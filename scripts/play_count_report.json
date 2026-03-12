@@ -1,0 +1,54 @@
+{
+  "timestamp": "2026-02-21 00:20:34",
+  "conclusion": "CONFIRMED: Douyin intentionally returns play_count=0 for ALL web API endpoints",
+  "test_results": {
+    "path_a_v2_stats_POST": {
+      "verdict": "FAIL",
+      "detail": "This is a REPORTING endpoint (for posting play stats), not a QUERY endpoint. Returns 'status_code: 5, 参数不合法'"
+    },
+    "path_b_author_post_GET": {
+      "verdict": "FAIL",
+      "detail": "Returns full video list with statistics, but play_count is always 0. Other stats (digg, comment, share, collect) are correct.",
+      "sample": {
+        "aweme_id": "7310269622870150439",
+        "play_count": 0,
+        "digg_count": 57626,
+        "comment_count": 1523
+      }
+    },
+    "path_c_ssr_render_data": {
+      "verdict": "FAIL",
+      "detail": "RENDER_DATA only contains app config (tccConfig, backendAbTest), not video data. Video data is loaded by client-side JavaScript."
+    },
+    "path_d_v1_detail_GET": {
+      "verdict": "FAIL",
+      "detail": "Returns full statistics object including play_count field, but value is always 0. Confirmed by examining full JSON response.",
+      "sample": {
+        "statistics": {
+          "admire_count": 0,
+          "collect_count": 10227,
+          "comment_count": 2470,
+          "digg_count": 34898,
+          "play_count": 0,
+          "share_count": 4049
+        }
+      }
+    },
+    "path_e_feed_api": {
+      "verdict": "FAIL",
+      "detail": "Recommend feed also returns play_count=0"
+    },
+    "path_f_browser_automation": {
+      "verdict": "FAIL",
+      "detail": "Playwright headless browser can load the page but no play_count API calls intercepted. Douyin anti-bot may block headless browsers from seeing full content."
+    }
+  },
+  "analysis": "Douyin deliberately withholds play_count from ALL web API responses. The field exists in the response schema but is always 0. Other engagement metrics (digg_count, comment_count, share_count, collect_count) are returned correctly. This is a platform-level restriction, not a technical bug.",
+  "known_solutions": {
+    "1_official_api": "Douyin Open Platform API — requires enterprise verification (企业认证), not available for individual users",
+    "2_mobile_api": "Mobile API simulation with device fingerprinting (device_id, install_id, etc.) — complex, fragile, constantly changes",
+    "3_third_party": "TikHub API or similar services — costs ~$0.001/request, reliable but has cost",
+    "4_no_play_count": "Redesign evaluation system to NOT rely on play_count — use engagement-based proxy metrics instead"
+  },
+  "recommendation": "Option 4 is the most practical: redesign the evaluation system using engagement density metrics (digg+comment+share+collect per video) instead of play_count-based metrics like 万播转化密度. The engagement metrics are fully available and highly correlated with content quality."
+}

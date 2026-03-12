@@ -1,0 +1,18 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+sqlalchemy==2.0.36
+aiosqlite
+httpx
+apscheduler==3.10.4
+pydantic
+pydantic-settings
+python-multipart==0.0.20
+dashscope  # DashScope Fun-ASR cloud speech recognition
+webvtt-py==0.5.1
+aiofiles
+greenlet>=3.0.0
+edge-tts  # Microsoft Edge TTS (free, high-quality Chinese voices)
+playwright  # Headless browser for anti-bot bypass (search fallback)
+f2  # Douyin a_bogus/msToken signing
+arq>=0.26.0  # Async Redis Queue - cross-platform task queue (Windows/macOS/Linux)
+redis>=5.0.0  # Redis client

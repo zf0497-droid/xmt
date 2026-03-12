@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.eggs/
+venv/
+.venv/
+
+# Node
+node_modules/
+frontend/dist/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Data
+data/db/*.db
+data/downloads/*
+data/whisper/*
+!data/db/.gitkeep
+!data/downloads/.gitkeep
+!data/whisper/.gitkeep
+
+# Environment
+.env
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+.docker/
+
+# Plans
+.cursor/
+.tasks/
+
+# Ignored large media and models
+backend/data/local_dh/
+backend/data/local_tts/
+backend/data/media/
+backend/venv/

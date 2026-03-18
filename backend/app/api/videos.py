@@ -122,81 +122,156 @@ async def resolve_share_link(
     body: ShareResolveRequest,
     db: AsyncSession = Depends(get_db),
 ):
-    """Resolve Douyin share text/link to a local video and transcript."""
+    """Resolve share text/link to video detail and transcript.
+
+    支持抖音、小红书、今日头条三个平台。
+    优先使用移动端分享页解析（不走API，反爬概率低）。
+    """
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="text is required")
 
-    from app.core.crawler import resolve_short_url, fetch_video_detail
+    from app.core.mobile_video_parser import (
+        parse_share_url, detect_platform as detect_plat, extract_url_from_text,
+    )
 
     detected_url = _extract_first_url(text) or ""
+    plat = detect_plat(detected_url) if detected_url else "unknown"
+
+    # ━━━ 策略1：移动端分享页解析（全平台通用，反爬低） ━━━
+    parsed = await parse_share_url(detected_url or text)
+    detail = parsed.to_detail_dict() if parsed.success else {}
+    logger.info(
+        f"[ResolveShare] 移动端解析: platform={parsed.platform}, success={parsed.success}, "
+        f"video_url={'有' if detail.get('video_url') else '无'}, error={parsed.error or '无'}"
+    )
+
+    # ━━━ 策略2：抖音专用降级 — API + 真实Cookie ━━━
     aweme_id = _extract_aweme_id(text) or _extract_aweme_id(detected_url)
-    resolved_url = ""
+    if not aweme_id and detected_url:
+        from app.core.crawler import resolve_short_url
+        resolved = await resolve_short_url(detected_url)
+        if resolved:
+            aweme_id = _extract_aweme_id(resolved)
 
-    if not aweme_id and detected_url and "v.douyin.com" in detected_url:
-        resolved_url = (await resolve_short_url(detected_url)) or ""
-        aweme_id = _extract_aweme_id(resolved_url)
+    if plat == "douyin" and not detail.get("video_url") and aweme_id:
+        logger.info(f"[ResolveShare] 移动端未获取到video_url，尝试API降级 {aweme_id}")
+        from app.core.crawler import fetch_video_detail
+        from app.config import get_cookie
+        api_detail = await fetch_video_detail(aweme_id, bypass_breaker=True) or {}
+        if not api_detail.get("video_url"):
+            real_cookie = get_cookie()
+            if real_cookie:
+                api_detail = await fetch_video_detail(
+                    aweme_id, cookie_str=real_cookie, bypass_breaker=True
+                ) or api_detail
+        # 合并：API结果补充移动端缺失的字段
+        if api_detail:
+            for k, v in api_detail.items():
+                if v and not detail.get(k):
+                    detail[k] = v
 
-    if not aweme_id:
-        raise HTTPException(status_code=400, detail="未识别到抖音视频ID，请粘贴完整分享链接")
+    # ━━━ 准备返回数据 ━━━
+    # 对于抖音，尝试导入到本地数据库并提取字幕
+    video = None
+    transcript = ""
+    transcript_source = ""
 
-    # Find existing video by aweme_id
-    existing = await db.execute(select(Video).where(Video.aweme_id == aweme_id))
-    video = existing.scalar_one_or_none()
+    if aweme_id:
+        # 查找或导入到本地
+        existing = await db.execute(select(Video).where(Video.aweme_id == aweme_id))
+        video = existing.scalar_one_or_none()
 
-    if not video:
-        detail = await fetch_video_detail(aweme_id) or {}
-        import_result = await import_from_search(
-            ImportFromSearchRequest(
-                aweme_id=aweme_id,
-                desc=detail.get("desc", "") or "",
-                cover_url=detail.get("cover_url", "") or "",
-                video_url=detail.get("video_url", "") or "",
-                digg_count=detail.get("digg_count", 0) or 0,
-                comment_count=detail.get("comment_count", 0) or 0,
-                share_count=detail.get("share_count", 0) or 0,
-                collect_count=detail.get("collect_count", 0) or 0,
-                play_count=detail.get("play_count", 0) or 0,
-            ),
-            db,
-        )
-        video_id = import_result.get("video_id")
-        if not video_id:
-            raise HTTPException(status_code=500, detail="导入抖音视频失败")
-        created = await db.execute(select(Video).where(Video.id == int(video_id)))
-        video = created.scalar_one_or_none()
+        if not video and detail:
+            try:
+                import_result = await import_from_search(
+                    ImportFromSearchRequest(
+                        aweme_id=aweme_id,
+                        desc=detail.get("desc", "") or "",
+                        cover_url=detail.get("cover_url", "") or "",
+                        video_url=detail.get("video_url", "") or "",
+                        digg_count=detail.get("digg_count", 0) or 0,
+                        comment_count=detail.get("comment_count", 0) or 0,
+                        share_count=detail.get("share_count", 0) or 0,
+                        collect_count=detail.get("collect_count", 0) or 0,
+                        play_count=detail.get("play_count", 0) or 0,
+                    ),
+                    db,
+                )
+                vid_id = import_result.get("video_id")
+                if vid_id:
+                    created = await db.execute(select(Video).where(Video.id == int(vid_id)))
+                    video = created.scalar_one_or_none()
+            except Exception as e:
+                logger.warning(f"[ResolveShare] 导入视频失败: {e}")
 
-    if not video:
-        raise HTTPException(status_code=404, detail="未找到解析后的视频")
+        if video:
+            # 如果移动端解析拿到了 video_url 但数据库没有，更新
+            if detail.get("video_url") and not video.video_url:
+                from app.services.entity_ssot_service import upsert_video_ssot
+                video = await upsert_video_ssot(
+                    db, aweme_id=aweme_id, author_id=video.author_id,
+                    video_url=detail["video_url"],
+                )
+                await db.commit()
 
-    # Best-effort transcript extraction
-    transcript = (video.transcript or "").strip()
-    transcript_source = video.transcript_source or ""
-    if not transcript:
+            # 检查已有高质量文案缓存（字幕/ASR），有就直接用
+            transcript = (video.transcript or "").strip()
+            transcript_source = video.transcript_source or ""
+            if transcript and transcript_source in ("subtitle", "asr", "whisper"):
+                logger.info(f"[ResolveShare] 使用缓存文案: source={transcript_source}, len={len(transcript)}")
+            else:
+                # 没有高质量缓存 — 只尝试字幕URL（秒级），不走完整extract_transcript（慢）
+                transcript = ""
+                transcript_source = ""
+                if detail.get("subtitle_url") or video.subtitle_url:
+                    try:
+                        from app.core.subtitle_parser import download_and_parse_subtitle
+                        sub_url = detail.get("subtitle_url") or video.subtitle_url
+                        sub_text = await download_and_parse_subtitle(sub_url)
+                        if sub_text and len(sub_text.strip()) > 5:
+                            transcript = sub_text
+                            transcript_source = "subtitle"
+                            logger.info(f"[ResolveShare] 字幕提取成功: {len(transcript)} 字符")
+                    except Exception as e:
+                        logger.debug(f"[ResolveShare] 字幕提取失败: {e}")
+
+    # 最终兜底：如果仍没有transcript但有video_url，直接调ASR
+    if (not transcript or transcript_source == "desc") and detail.get("video_url") and parsed.content_type == "video":
+        logger.info(f"[ResolveShare] 有video_url但无语音文案，直接调ASR转写 ({parsed.platform})")
         try:
-            author_nickname = ""
-            if video.author_id:
-                a_res = await db.execute(select(Author).where(Author.id == video.author_id))
-                a = a_res.scalar_one_or_none()
-                if a:
-                    author_nickname = a.nickname or ""
-
-            extracted = await subtitle_service.extract_transcript(db, video, author_nickname, force=False)
-            transcript = (extracted.get("transcript", "") or "").strip()
-            transcript_source = extracted.get("source", "") or transcript_source
-            await db.refresh(video)
+            from app.core.dashscope_asr import transcribe_from_url
+            asr_text = await transcribe_from_url(detail["video_url"])
+            if asr_text and len(asr_text.strip()) > 5:
+                transcript = asr_text
+                transcript_source = "asr"
+                logger.info(f"[ResolveShare] ASR转写成功: {len(transcript)} 字符")
+                # 如果有数据库记录，同步更新
+                if video:
+                    from app.services.entity_ssot_service import upsert_video_ssot
+                    await upsert_video_ssot(
+                        db, aweme_id=video.aweme_id, author_id=video.author_id,
+                        transcript=transcript, transcript_source="asr",
+                    )
+                    await db.commit()
         except Exception as e:
-            logger.warning(f"[ResolveShare] transcript extraction failed for {aweme_id}: {e}")
+            logger.warning(f"[ResolveShare] ASR转写失败: {e}")
+
+    desc = detail.get("desc") or parsed.title or ""
+    final_transcript = transcript or desc
 
     return {
-        "success": True,
-        "aweme_id": aweme_id,
-        "video_id": video.id,
-        "desc": video.desc or "",
-        "transcript": transcript or (video.desc or ""),
-        "transcript_source": transcript_source,
+        "success": bool(detail) or parsed.success,
+        "aweme_id": aweme_id or "",
+        "video_id": video.id if video else None,
+        "platform": parsed.platform or plat,
+        "desc": desc,
+        "transcript": final_transcript,
+        "transcript_source": transcript_source if transcript else ("mobile_parse" if parsed.success else ""),
+        "video_url": detail.get("video_url") or "",
+        "cover_url": detail.get("cover_url") or "",
+        "author": parsed.author or "",
         "detected_url": detected_url,
-        "resolved_url": resolved_url,
     }
 
 

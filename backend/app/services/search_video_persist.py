@@ -37,7 +37,7 @@ async def persist_video_item(db: AsyncSession, item: Dict[str, Any]) -> Optional
         if not avatar_url:
             avatar_url = author_data.get("avatar_url", "")
 
-        # Save author first
+        # Save author first (force_create=True for search results — new authors should be created)
         author = await upsert_author_ssot(
             db,
             sec_uid=sec_uid,
@@ -48,6 +48,7 @@ async def persist_video_item(db: AsyncSession, item: Dict[str, Any]) -> Optional
             aweme_count=author_data.get("aweme_count", 0) or 0,
             total_favorited=author_data.get("total_favorited", 0) or 0,
             ip_location=author_data.get("location", "") or author_data.get("ip_location", ""),
+            force_create=True,
         )
         await db.flush()
 

@@ -102,18 +102,9 @@ class ContentPerformance(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
 
-    # Link to published content
-    publish_task_id = Column(
-        Integer,
-        ForeignKey("publish_tasks.id", ondelete="CASCADE"),
-        nullable=True,
-        index=True,
-    )
-    creation_record_id = Column(
-        Integer,
-        ForeignKey("creation_records.id", ondelete="SET NULL"),
-        nullable=True,
-    )
+    # Link to published content (no FK — tables created later)
+    publish_task_id = Column(Integer, nullable=True, index=True)
+    creation_record_id = Column(Integer, nullable=True)
     pipeline_run_id = Column(
         Integer,
         ForeignKey("pipeline_runs.id", ondelete="SET NULL"),

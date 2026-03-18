@@ -472,9 +472,31 @@ async def search_douyin_stream(
         throttle.release(acquired, success=False)
         raise HTTPException(status_code=500, detail=f"数据库预加载失败: {e}")
 
-    # ── Always use Playwright for search ──
-    use_playwright = True
-    logger.info(f"[SearchStream] Using Playwright browser search for '{keyword}'")
+    # ── Determine search strategy ──
+    # HTTP API search is faster (~2s) but requires real user cookies.
+    # Playwright browser search is slower (~15s) but works as fallback.
+    # Guest cookies cannot access Douyin search (redirects to /jingxuan).
+    use_playwright = True  # default fallback
+    has_user_cookie = False
+    cookie_db_session = None  # 用于传递给search_videos_stream
+    try:
+        from app.services.cookie_pool_service import get_best_cookie_for_search_with_id
+        cookie_db_session = AsyncSessionLocal()  # 创建session供搜索使用
+        _ck_str, _ck_id, _ck_phone = await get_best_cookie_for_search_with_id(cookie_db_session)
+        has_user_cookie = _ck_id > 0  # id > 0 means from cookie pool (real user)
+    except Exception:
+        if cookie_db_session:
+            await cookie_db_session.close()
+            cookie_db_session = None
+        pass
+
+    if has_user_cookie:
+        # Use HTTP API (faster, ~2s, uses real user cookie with a_bogus signing)
+        use_playwright = False
+        logger.info(f"[SearchStream] Using HTTP API search for '{keyword}' (user cookie #{_ck_id})")
+    else:
+        # Still try Playwright, but it may fail for guest cookies
+        logger.info(f"[SearchStream] No user cookie, trying Playwright for '{keyword}'")
 
     async def event_generator():
         all_items_for_persist: list = []
@@ -567,7 +589,7 @@ async def search_douyin_stream(
 
                 # Save to database immediately and return DB records
                 from app.services.search_video_persist import persist_video_item
-                from app.core.arq_tasks import get_arq_pool
+                from app.core.arq_tasks import enqueue_author_refresh
                 db_items = []
                 author_sec_uids = set()
                 async with AsyncSessionLocal() as persist_db:
@@ -580,11 +602,11 @@ async def search_douyin_stream(
                                 author_sec_uids.add(item["author"]["sec_uid"])
                     await persist_db.commit()
 
-                # Enqueue ARQ tasks to fetch complete author info
-                if author_sec_uids:
-                    arq_pool = await get_arq_pool()
+                # Enqueue tasks to fetch complete author info (only if enabled)
+                from app.config import settings as _app_settings
+                if _app_settings.search_auto_refresh and author_sec_uids:
                     for sec_uid in author_sec_uids:
-                        await arq_pool.enqueue_job('refresh_author_info_task', sec_uid)
+                        await enqueue_author_refresh(sec_uid, priority=50)
 
                 all_items_for_persist.extend(page_data.get("items", []))
 
@@ -604,6 +626,7 @@ async def search_douyin_stream(
                     duration=duration,
                     count=count,
                     offset=offset,
+                    db=cookie_db_session,  # 传入Cookie池数据库session
                 ):
                     if page_data.get("done"):
                         yield f"event: done\ndata: {json.dumps(page_data, ensure_ascii=False, cls=_SafeEncoder)}\n\n"
@@ -617,9 +640,17 @@ async def search_douyin_stream(
                         yield f"event: info\ndata: {json.dumps({'message': page_data.get('message', '')}, ensure_ascii=False, cls=_SafeEncoder)}\n\n"
                         continue
 
+                    if page_data.get("captcha_required"):
+                        yield f"event: captcha_required\ndata: {json.dumps({'captcha_required': True, 'message': page_data.get('message', '需要手动验证')}, ensure_ascii=False, cls=_SafeEncoder)}\n\n"
+                        continue
+
+                    if page_data.get("cookie_expired"):
+                        yield f"event: cookie_expired\ndata: {json.dumps({'cookie_expired': True, 'message': page_data.get('message', 'Cookie 已失效')}, ensure_ascii=False, cls=_SafeEncoder)}\n\n"
+                        continue
+
                     # Save to database immediately and return DB records
                     from app.services.search_video_persist import persist_video_item
-                    from app.core.arq_tasks import get_arq_pool
+                    from app.core.arq_tasks import enqueue_author_refresh
                     db_items = []
                     author_sec_uids = set()
                     async with AsyncSessionLocal() as persist_db:
@@ -632,11 +663,11 @@ async def search_douyin_stream(
                                     author_sec_uids.add(item["author"]["sec_uid"])
                         await persist_db.commit()
 
-                    # Enqueue ARQ tasks to fetch complete author info
-                    if author_sec_uids:
-                        arq_pool = await get_arq_pool()
+                    # Enqueue tasks to fetch complete author info (only if enabled)
+                    from app.config import settings as _app_settings
+                    if _app_settings.search_auto_refresh and author_sec_uids:
                         for sec_uid in author_sec_uids:
-                            await arq_pool.enqueue_job('refresh_author_info_task', sec_uid)
+                            await enqueue_author_refresh(sec_uid, priority=50)
 
                     all_items_for_persist.extend(page_data.get("items", []))
 
@@ -715,6 +746,9 @@ async def search_douyin_stream(
         finally:
             if not _throttle_released[0]:
                 throttle.release(acquired, success=False)
+            # 关闭Cookie数据库session
+            if cookie_db_session:
+                await cookie_db_session.close()
 
     return StreamingResponse(
         _guarded_generator(),
@@ -1049,6 +1083,7 @@ class KeywordRequest(BaseModel):
     search_type: str = "video"
     is_active: bool = True
     schedule_minutes: int = 720  # default 12h, min 5 minutes
+    search_publish_days: int = 0  # 0=不限,1,2,3,7,15,30,60,90,150
 
 
 @router.get("/keywords")
@@ -1088,6 +1123,7 @@ async def list_keywords(db: AsyncSession = Depends(get_db)):
                 "discovered_author_count": getattr(kw, "discovered_author_count", 0) or 0,
                 "high_match_author_count": getattr(kw, "high_match_author_count", 0) or 0,
                 "effectiveness_score": round(getattr(kw, "effectiveness_score", 0) or 0, 2),
+                "search_publish_days": getattr(kw, "search_publish_days", 0) or 0,
             }
             for kw in keywords
         ],
@@ -1110,6 +1146,7 @@ async def add_keyword(body: KeywordRequest, db: AsyncSession = Depends(get_db)):
         search_type=body.search_type,
         is_active=body.is_active,
         schedule_minutes=max(5, body.schedule_minutes),
+        search_publish_days=body.search_publish_days,
     )
     db.add(kw)
     await db.flush()
@@ -1134,6 +1171,7 @@ async def update_keyword(
     kw.search_type = body.search_type
     kw.is_active = body.is_active
     kw.schedule_minutes = max(5, body.schedule_minutes)
+    kw.search_publish_days = body.search_publish_days
     return {"success": True}
 
 

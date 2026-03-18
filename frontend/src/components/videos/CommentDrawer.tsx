@@ -3,7 +3,7 @@
  * Fetches comments on open; supports refresh and reply toggling.
  */
 
-import { useState } from "react"
+import { useState, useEffect } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import {
   Sheet,
@@ -12,9 +12,10 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet"
 import { Button } from "@/components/ui/button"
-import { Loader2, RefreshCw, ThumbsUp, ChevronDown, ChevronUp, MapPin, MessageCircle } from "lucide-react"
+import { Loader2, RefreshCw, ThumbsUp, ChevronDown, ChevronUp, MapPin, MessageCircle, Target } from "lucide-react"
 import { commentsApi } from "@/lib/api"
 import { cn } from "@/lib/utils"
+import { toast } from "sonner"
 
 interface CommentReply {
   comment_id: string
@@ -170,9 +171,49 @@ function TopLevelComment({ comment }: { comment: CommentItem }) {
   )
 }
 
+function IntentionLeadsInDrawer({ videoId }: { videoId: number }) {
+  const [leads, setLeads] = useState<any[]>([])
+  const [loading, setLoading] = useState(true)
+
+  useEffect(() => {
+    fetch(`/api/intention-leads/video/${videoId}`)
+      .then(r => r.json())
+      .then(d => setLeads(d.items || []))
+      .catch(() => {})
+      .finally(() => setLoading(false))
+  }, [videoId])
+
+  if (loading) return <div className="text-xs text-muted-foreground py-2">加载意向用户...</div>
+  if (leads.length === 0) return <div className="text-xs text-muted-foreground py-2">暂无意向用户（需配置意向关键词）</div>
+
+  return (
+    <div>
+      <p className="text-xs font-medium text-orange-700 mb-2">意向用户 ({leads.length})</p>
+      <div className="space-y-1.5 max-h-48 overflow-y-auto">
+        {leads.slice(0, 20).map((lead, i) => (
+          <div key={i} className="text-xs flex items-start gap-2">
+            <span className="font-medium text-foreground/80 min-w-[80px] truncate">{lead.user_nickname}</span>
+            <span className="text-muted-foreground flex-1 truncate">{lead.comment_text}</span>
+            <a
+              href={lead.douyin_profile_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-blue-500 hover:underline flex-shrink-0"
+            >
+              主页
+            </a>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 export default function CommentDrawer({ open, onOpenChange, videoId, videoTitle }: CommentDrawerProps) {
   const queryClient = useQueryClient()
   const [refreshing, setRefreshing] = useState(false)
+  const [syncing, setSyncing] = useState(false)
+  const [showIntention, setShowIntention] = useState(false)
 
   const { data, isLoading, isError, error, refetch } = useQuery<CommentData>({
     queryKey: ["video-comments", videoId],
@@ -196,6 +237,20 @@ export default function CommentDrawer({ open, onOpenChange, videoId, videoTitle 
     }
   }
 
+  const handleFullFetchComments = async () => {
+    if (!videoId) return
+    setSyncing(true)
+    try {
+      const res = await fetch(`/api/sync/video/${videoId}/comments`, { method: 'POST' })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      toast.success('全量评论采集已加入同步队列')
+    } catch (err: any) {
+      toast.error(err.message || '全量获取失败')
+    } finally {
+      setSyncing(false)
+    }
+  }
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" className="w-full sm:max-w-lg overflow-y-auto p-0">
@@ -213,16 +268,38 @@ export default function CommentDrawer({ open, onOpenChange, videoId, videoTitle 
                 </span>
               )}
             </SheetTitle>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={handleRefresh}
-              disabled={refreshing || isLoading}
-              className="h-8 gap-1 text-xs"
-            >
-              <RefreshCw className={cn("w-3.5 h-3.5", (refreshing || isLoading) && "animate-spin")} />
-              刷新
-            </Button>
+            <div className="flex items-center gap-1">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setShowIntention(v => !v)}
+                className={cn("h-8 gap-1 text-xs", showIntention && "text-orange-500 bg-orange-50")}
+              >
+                <Target className="w-3.5 h-3.5" />
+                意向用户
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={handleFullFetchComments}
+                disabled={syncing}
+                className="h-8 gap-1 text-xs"
+                title="全量获取所有评论（无页数限制）"
+              >
+                <RefreshCw className={cn("w-3.5 h-3.5", syncing && "animate-spin")} />
+                全量采集
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={handleRefresh}
+                disabled={refreshing || isLoading}
+                className="h-8 gap-1 text-xs"
+              >
+                <RefreshCw className={cn("w-3.5 h-3.5", (refreshing || isLoading) && "animate-spin")} />
+                刷新
+              </Button>
+            </div>
           </div>
           {videoTitle && (
             <p className="text-xs text-muted-foreground truncate mt-1">{videoTitle}</p>
@@ -233,6 +310,13 @@ export default function CommentDrawer({ open, onOpenChange, videoId, videoTitle 
             </p>
           )}
         </SheetHeader>
+
+        {/* Intention leads panel */}
+        {showIntention && videoId && (
+          <div className="border-b px-5 py-3 bg-orange-50/50">
+            <IntentionLeadsInDrawer videoId={videoId} />
+          </div>
+        )}
 
         <div className="px-5 py-2">
           {/* Loading */}

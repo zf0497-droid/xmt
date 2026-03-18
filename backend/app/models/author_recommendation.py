@@ -22,12 +22,7 @@ class AuthorRecommendation(Base):
         nullable=False,
         index=True,
     )
-    demand_profile_id = Column(
-        Integer,
-        ForeignKey("demand_profiles.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
+    demand_profile_id = Column(Integer, nullable=True, index=True)
 
     # ── Author snapshot (denormalized for quick display) ──
     sec_uid = Column(String(255), nullable=False)

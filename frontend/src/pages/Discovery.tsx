@@ -216,6 +216,7 @@ export default function Discovery() {
   const [showKeywordPanel, setShowKeywordPanel] = useState(false)
   const [newKeyword, setNewKeyword] = useState("")
   const [newScheduleMinutes, setNewScheduleMinutes] = useState(720)
+  const [newPublishDays, setNewPublishDays] = useState(0)
 
   // Debounced keyword for suggestions (200ms for fast autocomplete)
   const [debouncedKw, setDebouncedKw] = useState("")
@@ -263,8 +264,8 @@ export default function Discovery() {
   const monitoredKeywords = keywordsData?.items || []
 
   const addKeywordMut = useMutation({
-    mutationFn: (data: { keyword: string; schedule_minutes: number }) =>
-      discoveryApi.addKeyword({ keyword: data.keyword, schedule_minutes: data.schedule_minutes }),
+    mutationFn: (data: { keyword: string; schedule_minutes: number; search_publish_days?: number }) =>
+      discoveryApi.addKeyword({ keyword: data.keyword, schedule_minutes: data.schedule_minutes, search_publish_days: data.search_publish_days }),
     onSuccess: () => {
       toast.success("关键词已添加到监控")
       setNewKeyword("")
@@ -728,7 +729,7 @@ export default function Discovery() {
               onChange={(e) => setNewKeyword(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && newKeyword.trim()) {
-                  addKeywordMut.mutate({ keyword: newKeyword.trim(), schedule_minutes: newScheduleMinutes })
+                  addKeywordMut.mutate({ keyword: newKeyword.trim(), schedule_minutes: newScheduleMinutes, search_publish_days: newPublishDays })
                 }
               }}
             />
@@ -756,10 +757,26 @@ export default function Discovery() {
               <option value={720}>12小时</option>
               <option value={1440}>24小时</option>
             </select>
+            <select
+              className="h-8 text-xs bg-muted border rounded px-2"
+              value={newPublishDays}
+              onChange={(e) => setNewPublishDays(Number(e.target.value))}
+            >
+              <option value={0}>不限时间</option>
+              <option value={1}>1天内</option>
+              <option value={2}>2天内</option>
+              <option value={3}>3天内</option>
+              <option value={7}>7天内</option>
+              <option value={15}>15天内</option>
+              <option value={30}>30天内</option>
+              <option value={60}>60天内</option>
+              <option value={90}>90天内</option>
+              <option value={150}>150天内</option>
+            </select>
             <Button
               size="sm"
               className="h-8 text-xs"
-              onClick={() => newKeyword.trim() && addKeywordMut.mutate({ keyword: newKeyword.trim(), schedule_minutes: newScheduleMinutes })}
+              onClick={() => newKeyword.trim() && addKeywordMut.mutate({ keyword: newKeyword.trim(), schedule_minutes: newScheduleMinutes, search_publish_days: newPublishDays })}
               disabled={!newKeyword.trim() || addKeywordMut.isPending}
             >
               <Plus className="h-3 w-3 mr-0.5" />
@@ -806,7 +823,25 @@ export default function Discovery() {
                         </span>
                       )}
                       <span className="text-muted-foreground/50 text-[10px]">每{scheduleLabel}</span>
+                      {(kw.search_publish_days || 0) > 0 && (
+                        <span className="text-muted-foreground/50 text-[10px]">{kw.search_publish_days}天内</span>
+                      )}
                       <div className="ml-auto flex items-center gap-1.5">
+                        <select
+                          className="h-5 text-[10px] bg-muted border rounded px-1 opacity-0 group-hover:opacity-100 transition-opacity"
+                          value={kw.search_publish_days || 0}
+                          onChange={(e) => updateKeywordMut.mutate({
+                            id: kw.id,
+                            data: { keyword: kw.keyword, is_active: kw.is_active, schedule_minutes: kw.schedule_minutes || 720, search_publish_days: Number(e.target.value) }
+                          })}
+                        >
+                          <option value={0}>不限</option>
+                          <option value={1}>1天</option>
+                          <option value={3}>3天</option>
+                          <option value={7}>7天</option>
+                          <option value={30}>30天</option>
+                          <option value={90}>90天</option>
+                        </select>
                         <button
                           className={cn(
                             "text-[10px] px-1.5 py-0.5 rounded transition-colors",
@@ -814,7 +849,7 @@ export default function Discovery() {
                           )}
                           onClick={() => updateKeywordMut.mutate({
                             id: kw.id,
-                            data: { keyword: kw.keyword, is_active: !kw.is_active, schedule_minutes: kw.schedule_minutes || 720 }
+                            data: { keyword: kw.keyword, is_active: !kw.is_active, schedule_minutes: kw.schedule_minutes || 720, search_publish_days: kw.search_publish_days || 0 }
                           })}
                         >
                           {kw.is_active ? "已启用" : "已暂停"}

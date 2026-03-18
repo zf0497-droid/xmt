@@ -46,16 +46,35 @@ async def transcribe_from_url(video_url: str) -> Optional[str]:
 
     try:
         # Step 1: Download video
-        logger.info("Downloading video for ASR transcription...")
-        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
-            resp = await client.get(video_url, headers={
-                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                              "AppleWebKit/537.36 (KHTML, like Gecko) "
-                              "Chrome/131.0.0.0 Safari/537.36",
-                "Referer": "https://www.douyin.com/",
-            })
+        logger.info(f"Downloading video for ASR transcription: {video_url[:80]}...")
+        from app.config import get_cookie
+
+        # 根据URL判断平台，设置正确的Referer和Cookie
+        url_lower = video_url.lower()
+        if "xiaohongshu" in url_lower or "xhscdn" in url_lower or "xhs" in url_lower:
+            referer = "https://www.xiaohongshu.com/"
+            cookie_str = ""  # 小红书CDN不需要Cookie
+        elif "toutiao" in url_lower or "snssdk" in url_lower or "ixigua" in url_lower:
+            referer = "https://m.toutiao.com/"
+            cookie_str = ""
+        else:
+            referer = "https://www.douyin.com/"
+            # 优先用真实Cookie下载（抖音无水印URL通常需要真实Cookie）
+            cookie_str = get_cookie() or get_cookie()
+
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/131.0.0.0 Safari/537.36",
+            "Referer": referer,
+        }
+        if cookie_str:
+            headers["Cookie"] = cookie_str
+
+        async with httpx.AsyncClient(timeout=120, follow_redirects=True, verify=False) as client:
+            resp = await client.get(video_url, headers=headers)
             if resp.status_code != 200:
-                logger.error(f"Video download failed: status {resp.status_code}")
+                logger.error(f"Video download failed: status {resp.status_code}, url={video_url[:100]}")
                 return None
 
             tmp_video = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)

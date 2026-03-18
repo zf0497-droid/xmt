@@ -36,19 +36,6 @@ export function applyAuthorFilters(authors: any[], filters: AuthorFilters): any[
       if (followers < min || followers > max) return false
     }
 
-    // Duration Range Filter (average video duration)
-    if (filters.durationRange) {
-      const duration = author.avg_duration || 0
-      const ranges: Record<string, [number, number]> = {
-        "<15": [0, 14],
-        "15-30": [15, 29],
-        "30-60": [30, 59],
-        ">60": [60, Infinity],
-      }
-      const [min, max] = ranges[filters.durationRange]
-      if (duration < min || duration > max) return false
-    }
-
     // Location Filter
     if (filters.location) {
       const location = author.location || ""

@@ -1,12 +1,13 @@
 import { useState, lazy, Suspense } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import {
-  Users, Music, Video, Search, Trash2, Loader2, AlertTriangle,
+  Users, Music, Video, Search, Trash2, Loader2, AlertTriangle, Plus,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { discoveryApi, videosApi, bgmApi, seoLibraryApi } from "@/lib/api"
 import { toast } from "sonner"
+import { AddAuthorDialog } from "@/components/authors/AddAuthorDialog"
 
 // Lazy-load tab content components
 const AuthorLibraryTab = lazy(() => import("@/components/resources/AuthorLibraryTab"))
@@ -114,8 +115,9 @@ export default function ResourceHub() {
             </button>
           ))}
 
-          {/* Clear All Button */}
-          <div className="ml-auto">
+          {/* Action Buttons */}
+          <div className="ml-auto flex items-center gap-2">
+            {activeTab === "authors" && <AddAuthorDialog />}
             <Button
               variant="ghost"
               size="sm"

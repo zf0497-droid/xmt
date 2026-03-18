@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { systemApi } from "@/lib/api"
 import { useSyncExternalStore, useState } from "react"
-import { ChevronUp, ChevronDown, Activity, Loader2, Search, Eye, Zap, Brain, Users, Cpu } from "lucide-react"
+import { ChevronUp, ChevronDown, Activity, Loader2, Search, Eye, Zap, Brain, Users, Database } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { subscribe as smSubscribe, getSnapshot as smGetSnapshot } from "@/lib/searchManager"
 
@@ -12,7 +12,7 @@ const TASK_ICONS: Record<string, typeof Activity> = {
   manual_search: Search,
   post_processing: Brain,
   backfill: Users,
-  arq_worker: Cpu,
+  queue_worker: Database,
 }
 
 const TASK_LABELS: Record<string, string> = {
@@ -22,7 +22,7 @@ const TASK_LABELS: Record<string, string> = {
   manual_search: "手动搜索",
   post_processing: "AI 分析",
   backfill: "数据回填",
-  arq_worker: "后台任务",
+  queue_worker: "队列任务",
 }
 
 function formatElapsed(s: number): string {
@@ -46,18 +46,16 @@ export function StatusBar() {
   const throttle = data?.throttle
   const pp = ss.postProgress
   const backfill = data?.backfill
-  const arq = data?.arq
+  const queue = data?.queue
 
   const allTasks = [...backendTasks]
 
-  // Add ARQ worker jobs (显示在最前面，与手动任务分开)
-  if (arq?.active_jobs > 0 && arq?.jobs) {
-    arq.jobs.forEach((job: any) => {
-      allTasks.unshift({
-        type: "arq_worker",
-        detail: `ARQ: ${job.function || '后台任务'}`,
-        elapsed_seconds: 0,
-      })
+  // Add queue worker tasks
+  if ((queue?.running ?? 0) > 0) {
+    allTasks.unshift({
+      type: "queue_worker",
+      detail: `队列: ${queue?.running ?? 0} 个任务执行中`,
+      elapsed_seconds: 0,
     })
   }
 
@@ -85,7 +83,7 @@ export function StatusBar() {
   }
 
   const hasTasks = allTasks.length > 0
-  const isBusy = hasTasks || throttle?.is_busy || ss.isStreaming || !!pp || backfill?.running || (arq?.active_jobs > 0)
+  const isBusy = hasTasks || throttle?.is_busy || ss.isStreaming || !!pp || backfill?.running
 
   const progressPct = backfill?.running
     ? Math.round((backfill.done / Math.max(backfill.total, 1)) * 100)
@@ -150,14 +148,14 @@ export function StatusBar() {
           {data && (
             <div className="flex items-center gap-3 text-[10px] mr-3">
               <div className="flex items-center gap-1">
-                <div className={cn("h-1.5 w-1.5 rounded-full", data.redis?.status === 'ok' ? 'bg-green-400' : 'bg-red-400')} />
-                <span className="text-muted-foreground/60">Redis</span>
+                <div className={cn("h-1.5 w-1.5 rounded-full", data.database?.status === 'ok' ? 'bg-green-400' : 'bg-red-400')} />
+                <span className="text-muted-foreground/60">PG</span>
               </div>
               <div className="flex items-center gap-1">
-                <div className={cn("h-1.5 w-1.5 rounded-full", data.arq?.status === 'ok' ? 'bg-green-400' : 'bg-red-400')} />
-                <span className="text-muted-foreground/60">ARQ</span>
-                {data.arq?.queue_length > 0 && (
-                  <span className="text-[9px] text-muted-foreground/40">({data.arq.queue_length})</span>
+                <div className={cn("h-1.5 w-1.5 rounded-full", queue?.status === 'ok' ? 'bg-green-400' : 'bg-red-400')} />
+                <span className="text-muted-foreground/60">队列</span>
+                {(queue?.pending ?? 0) > 0 && (
+                  <span className="text-[9px] text-muted-foreground/40">({queue?.pending ?? 0})</span>
                 )}
               </div>
             </div>

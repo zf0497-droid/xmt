@@ -30,18 +30,8 @@ def _mask_phone(phone: str) -> str:
 async def get_best_cookie_for_search(db: AsyncSession) -> Optional[str]:
     """Get the best available cookie for search operations.
 
-    Priority:
-      1. Global cookie from settings (if set)
-      2. Pool cookies with search_ok=True, ordered by priority then fail_count
-
-    Returns cookie string or None.
+    Search requires real (user) cookies. Returns None if no user cookie available.
     """
-    # Priority 1: Global cookie from config (always use if available)
-    global_cookie = get_cookie()
-    if global_cookie:
-        return global_cookie
-
-    # Priority 2: Pool cookies
     try:
         result = await db.execute(
             select(CookieEntry)
@@ -69,9 +59,10 @@ async def get_best_cookie_for_search_with_id(
 ) -> Tuple[Optional[str], int, str]:
     """Get the best available cookie for search, returning full context.
 
+    Search requires user pool cookies. Returns None if no user cookie available.
     Returns:
         (cookie_str, cookie_id, phone)
-        - cookie_id=0 means it's from the global fallback (not from pool)
+        - cookie_id=0 means no cookie available
     """
     try:
         result = await db.execute(
@@ -92,7 +83,7 @@ async def get_best_cookie_for_search_with_id(
     except Exception as e:
         logger.warning(f"Cookie pool query failed (db may be locked): {e}")
 
-    return get_cookie(), 0, ""
+    return None, 0, ""
 
 
 async def get_best_cookie_for_monitor(db: AsyncSession) -> Optional[str]:
@@ -110,6 +101,7 @@ async def get_best_cookie_for_monitor(db: AsyncSession) -> Optional[str]:
         await db.flush()
         return entry.cookie
 
+    # get_cookie() 内部已包含游客Cookie兜底
     return get_cookie()
 
 

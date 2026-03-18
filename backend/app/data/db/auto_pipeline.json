@@ -1,0 +1,10 @@
+{
+  "auto_enabled": false,
+  "auto_interval_minutes": 120,
+  "auto_stages": [
+    1,
+    2,
+    3
+  ],
+  "auto_author_filter": "monitoring"
+}

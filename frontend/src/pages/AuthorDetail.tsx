@@ -8,10 +8,12 @@ import { Badge } from "@/components/ui/badge"
 import { Switch } from "@/components/ui/switch"
 import { Input } from "@/components/ui/input"
 import {
-  ArrowLeft, Users, Video, TrendingUp, Flame, RefreshCw, Brain, Loader2,
-  BarChart3, Clock, Heart, ArrowUpDown, Search, Filter, Trash2, Check, X, History,
+  ArrowLeft, Users, Video, TrendingUp, TrendingDown, Flame, RefreshCw, Brain, Loader2,
+  BarChart3, Clock, Heart, ArrowUpDown, Search, Filter, Trash2, Check, X, History, GitCompare, Sparkles, FolderPlus,
 } from "lucide-react"
 import { AuthorViralConfigDialog } from "@/components/authors/AuthorViralConfigDialog"
+import { GroupManagementDialog } from "@/components/authors/GroupManagementDialog"
+import { ContentCreationDialog } from "@/components/authors/ContentCreationDialog"
 import { authorsApi, videosApi, analysisApi } from "@/lib/api"
 import { formatCount, parseUTC } from "@/lib/utils"
 import { toast } from "sonner"
@@ -311,33 +313,84 @@ export default function AuthorDetail() {
                 )}
               </div>
               <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <h2 className="text-lg font-bold">{author.nickname}</h2>
-                  {author.group_name && author.group_name !== "default" && (
-                    <Badge variant="outline">{author.group_name}</Badge>
-                  )}
+                  {author.groups?.map((g: string) => (
+                    <Badge key={g} variant="outline">{g}</Badge>
+                  ))}
                 </div>
                 <p className="text-sm text-muted-foreground mt-0.5">
-                  {author.unique_id ? `@${author.unique_id}` : author.sec_uid}
+                  {author.unique_id ? `@${author.unique_id}` : author.sec_uid?.slice(0, 20)}
                 </p>
+                {author.ip_location && (
+                  <p className="text-xs text-muted-foreground mt-1">📍 {author.ip_location}</p>
+                )}
                 <p className="text-sm text-muted-foreground mt-1 line-clamp-2">{author.signature || "暂无简介"}</p>
-                <div className="flex items-center gap-6 mt-3">
+
+                {/* Stats Grid */}
+                <div className="grid grid-cols-4 gap-3 mt-3">
                   <div className="text-center">
                     <p className="text-sm font-medium">{formatCount(author.follower_count)}</p>
                     <p className="text-[10px] text-muted-foreground">粉丝</p>
                   </div>
                   <div className="text-center">
-                    <p className="text-sm font-medium">{formatCount(author.following_count)}</p>
-                    <p className="text-[10px] text-muted-foreground">关注</p>
+                    <div className="flex items-center justify-center gap-1">
+                      <p className="text-sm font-medium">{author.yesterday_growth || 0}</p>
+                      {author.growth_trend > 0 && <TrendingUp className="h-3 w-3 text-green-500" />}
+                      {author.growth_trend < 0 && <TrendingDown className="h-3 w-3 text-red-500" />}
+                    </div>
+                    <p className="text-[10px] text-muted-foreground">昨日增粉</p>
                   </div>
                   <div className="text-center">
-                    <p className="text-sm font-medium">{formatCount(author.total_favorited)}</p>
-                    <p className="text-[10px] text-muted-foreground">获赞</p>
+                    <p className="text-sm font-medium">
+                      {author.follower_count > 0 ? (author.total_favorited / author.follower_count).toFixed(1) : "0"}
+                    </p>
+                    <p className="text-[10px] text-muted-foreground">赞粉比</p>
                   </div>
                   <div className="text-center">
                     <p className="text-sm font-medium">{author.aweme_count}</p>
-                    <p className="text-[10px] text-muted-foreground">作品</p>
+                    <p className="text-[10px] text-muted-foreground">作品数</p>
                   </div>
+                </div>
+
+                {/* Intention Stats */}
+                <div className="grid grid-cols-2 gap-3 mt-2">
+                  <div className="text-center">
+                    <p className="text-sm font-medium text-primary">{author.avg_intention_count?.toFixed(1) || 0}</p>
+                    <p className="text-[10px] text-muted-foreground">平均意向数</p>
+                  </div>
+                  <div className="text-center">
+                    <p className="text-sm font-medium text-orange-500">{author.intention_work_rate?.toFixed(1) || 0}%</p>
+                    <p className="text-[10px] text-muted-foreground">意向作品率</p>
+                  </div>
+                </div>
+
+                {/* Action Buttons */}
+                <div className="flex gap-2 mt-3">
+                  <Button size="sm" variant="outline" className="flex-1 h-8 text-xs" onClick={() => navigate(`/authors/compare?ids=${authorId}`)}>
+                    <GitCompare className="h-3 w-3 mr-1" />
+                    PK对比
+                  </Button>
+                  <ContentCreationDialog
+                    authorId={authorId}
+                    authorName={author?.nickname || "Unknown"}
+                    trigger={
+                      <Button size="sm" variant="outline" className="flex-1 h-8 text-xs">
+                        <Sparkles className="h-3 w-3 mr-1" />
+                        创作
+                      </Button>
+                    }
+                  />
+                  <GroupManagementDialog
+                    authorId={authorId}
+                    authorName={author?.nickname || "Unknown"}
+                    trigger={
+                      <Button size="sm" variant="outline" className="flex-1 h-8 text-xs">
+                        <FolderPlus className="h-3 w-3 mr-1" />
+                        分组
+                      </Button>
+                    }
+                  />
                 </div>
               </div>
             </div>
@@ -382,12 +435,18 @@ export default function AuthorDetail() {
       </Card>
 
       {/* Stats Cards */}
-      <div className="grid grid-cols-4 gap-4">
+      <div className="grid grid-cols-5 gap-4">
         {[
           { label: "总视频", value: stats?.total_videos || 0, icon: Video, color: "text-blue-400" },
           { label: "爆款率", value: `${stats?.viral_rate || 0}%`, icon: Flame, color: "text-orange-400" },
           { label: "周发布频率", value: `${stats?.avg_frequency || 0}篇/周`, icon: Clock, color: "text-green-400" },
           { label: "平均互动率", value: `${stats?.avg_engagement_rate || 0}%`, icon: Heart, color: "text-rose-400" },
+          {
+            label: "起号时间",
+            value: author?.created_at ? new Date(author.created_at).toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' }).replace(/\//g, '-') : '-',
+            icon: Users,
+            color: "text-cyan-400"
+          },
         ].map(({ label, value, icon: Icon, color }) => (
           <Card key={label} className="p-4">
             <div className="flex items-center gap-2 mb-1">

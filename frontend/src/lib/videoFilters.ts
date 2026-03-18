@@ -103,19 +103,19 @@ export function sortVideos(items: VideoItem[], field: SortField, order: SortOrde
         aVal = (a.digg_count || 0) + (a.comment_count || 0) + (a.share_count || 0) + (a.collect_count || 0)
         bVal = (b.digg_count || 0) + (b.comment_count || 0) + (b.share_count || 0) + (b.collect_count || 0)
         break
-      case "digg":
+      case "digg_count":
         aVal = a.digg_count || 0
         bVal = b.digg_count || 0
         break
-      case "comment":
+      case "comment_count":
         aVal = a.comment_count || 0
         bVal = b.comment_count || 0
         break
-      case "collect":
+      case "collect_count":
         aVal = a.collect_count || 0
         bVal = b.collect_count || 0
         break
-      case "share":
+      case "share_count":
         aVal = a.share_count || 0
         bVal = b.share_count || 0
         break

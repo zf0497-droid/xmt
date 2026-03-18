@@ -11,15 +11,97 @@ import re
 import json
 import asyncio
 import logging
+import random
 import urllib.parse
+import time
+from enum import Enum
 from typing import Optional, Dict, Any, List
 from datetime import datetime
 
 import httpx
 
-from app.config import get_cookie
+from app.config import get_cookie, get_proxy_url, settings as _settings
 
 logger = logging.getLogger(__name__)
+
+# 性能监控
+try:
+    from app.services.performance_monitor_service import get_performance_monitor
+    _perf_monitor = get_performance_monitor()
+except ImportError:
+    _perf_monitor = None
+
+# 缓存服务
+try:
+    from app.services.cache_service import get_cache_service, CacheKeys
+    _cache_service = get_cache_service()
+except ImportError:
+    _cache_service = None
+
+# 并发控制（从配置读取）
+try:
+    from app.services.concurrency_limiter_service import get_limiter
+    _concurrency_limiter = get_limiter(max_concurrent=_settings.crawler_max_concurrent)
+except ImportError:
+    _concurrency_limiter = None
+
+# API 限流
+try:
+    from app.services.rate_limiter_service import get_rate_limiter
+    _rate_limiter = get_rate_limiter()
+except ImportError:
+    _rate_limiter = None
+
+# 熔断器
+try:
+    from app.services.rate_limiter_service import get_circuit_breaker
+    _circuit_breaker = get_circuit_breaker()
+except ImportError:
+    _circuit_breaker = None
+
+
+# ---------------------------------------------------------------------------
+# 失败分类
+# ---------------------------------------------------------------------------
+
+class FailureType(Enum):
+    RATE_LIMITED = "rate_limited"    # HTTP 429
+    ANTI_CRAWL = "anti_crawl"       # 403、200空body、验证码跳转
+    NETWORK = "network"             # 超时、连接失败
+    DATA_EMPTY = "data_empty"       # 正常返回但无数据
+    AUTH_EXPIRED = "auth_expired"   # Cookie过期
+
+
+def classify_failure(
+    status_code: int = 0, body: str = "", exception: Exception = None,
+) -> FailureType:
+    """根据响应状态码、body、异常类型判断失败原因。"""
+    if exception and isinstance(exception, (httpx.TimeoutException, httpx.ConnectError)):
+        return FailureType.NETWORK
+    if status_code == 429:
+        return FailureType.RATE_LIMITED
+    if status_code == 403:
+        return FailureType.ANTI_CRAWL
+    if status_code == 200 and (not body or len(body) < 50):
+        return FailureType.ANTI_CRAWL
+    if status_code == 200 and body and ("verify" in body.lower() or "captcha" in body.lower()):
+        return FailureType.ANTI_CRAWL
+    return FailureType.DATA_EMPTY
+
+
+# ---------------------------------------------------------------------------
+# UA 轮换池（仅用于无签名请求，签名请求必须用 _COMMENT_UA）
+# ---------------------------------------------------------------------------
+
+_UA_POOL = [
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15",
+]
+
 
 DOUYIN_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -44,17 +126,48 @@ USER_POST_API = "https://www.douyin.com/aweme/v1/web/aweme/post/"
 VIDEO_DETAIL_API = "https://www.douyin.com/aweme/v1/web/aweme/detail/"
 
 
-def _build_headers(for_page: bool = False, cookie_str: Optional[str] = None) -> Dict[str, str]:
+def _build_client(timeout: int = 15, follow_redirects: bool = True) -> httpx.AsyncClient:
+    """统一创建 httpx 客户端，自动附加代理。"""
+    kwargs: Dict[str, Any] = {"timeout": timeout, "follow_redirects": follow_redirects}
+    proxy = get_proxy_url()
+    if proxy:
+        kwargs["proxy"] = proxy
+    return httpx.AsyncClient(**kwargs)
+
+
+def _random_delay() -> float:
+    """根据配置返回随机延迟秒数（request_delay_min ~ request_delay_max）。"""
+    lo = _settings.request_delay_min
+    hi = _settings.request_delay_max
+    return lo + random.random() * (hi - lo)
+
+
+async def _check_batch_limit() -> bool:
+    """检查批次限流。返回True=允许请求，False=批次已满。"""
+    try:
+        from app.services.rate_limiter_service import get_batch_limiter
+        limiter = get_batch_limiter()
+        return await limiter.acquire()
+    except Exception:
+        return True  # 限流器异常时不阻塞
+
+
+def _build_headers(
+    for_page: bool = False, cookie_str: Optional[str] = None, rotate_ua: bool = False,
+) -> Dict[str, str]:
     """Build request headers with cookie.
 
     Args:
         for_page:   Use page headers (vs API headers).
         cookie_str: Explicit cookie string. If None, falls back to global get_cookie().
+        rotate_ua:  If True, randomly pick a UA from _UA_POOL (only for unsigned requests).
     """
     headers = dict(DOUYIN_HEADERS if for_page else API_HEADERS)
     cookie = cookie_str if cookie_str is not None else get_cookie()
     if cookie:
         headers["Cookie"] = cookie
+    if rotate_ua:
+        headers["User-Agent"] = random.choice(_UA_POOL)
     return headers
 
 
@@ -79,13 +192,15 @@ async def fetch_author_aweme_count(
     """
     try:
         headers = _build_headers(cookie_str=cookie_str)
+        headers["User-Agent"] = _COMMENT_UA  # Must match a_bogus signing UA
         params = {
             "sec_user_id": sec_uid,
             "device_platform": "webapp",
             "aid": "6383",
         }
-        async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
-            resp = await client.get(USER_PROFILE_API, params=params, headers=headers)
+        signed_url = _sign_profile_url(USER_PROFILE_API, params)
+        async with _build_client(timeout=10) as client:
+            resp = await client.get(signed_url, headers=headers)
             data = resp.json()
             user = data.get("user") or {}
             count = user.get("aweme_count")
@@ -98,8 +213,8 @@ async def fetch_author_aweme_count(
 async def resolve_short_url(url: str) -> Optional[str]:
     """Resolve a Douyin short URL (v.douyin.com) to get the full URL."""
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10) as client:
-            resp = await client.get(url, headers=_build_headers(for_page=True))
+        async with _build_client(timeout=10) as client:
+            resp = await client.get(url, headers=_build_headers(for_page=True, rotate_ua=True))
             return str(resp.url)
     except Exception as e:
         logger.error(f"Failed to resolve short URL {url}: {e}")
@@ -110,40 +225,139 @@ async def resolve_short_url(url: str) -> Optional[str]:
 # Author info
 # ---------------------------------------------------------------------------
 
-async def fetch_author_info(sec_uid: str) -> Optional[Dict[str, Any]]:
-    """Fetch author profile information. Tries API first, then SSR page."""
-    headers = _build_headers()
-    params = {
-        "sec_user_id": sec_uid,
-        "publish_video_strategy_type": "2",
-        "device_platform": "webapp",
-        "aid": "6383",
-    }
+async def fetch_author_info(
+    sec_uid: str, cookie_str: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Fetch author profile information. Tries cache first, then API, then SSR page.
+
+    Args:
+        sec_uid: Author's sec_uid.
+        cookie_str: Explicit cookie string (e.g., from cookie pool rotation).
+                    If None, falls back to global get_cookie().
+    """
+    # 熔断器检查
+    if _circuit_breaker and not _circuit_breaker.can_proceed():
+        logger.warning(f"[CircuitBreaker] 熔断中，跳过 author info {sec_uid}")
+        return None
+
+    start_time = time.time()
+    success = False
+    error_msg = None
 
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            resp = await client.get(USER_PROFILE_API, params=params, headers=headers)
-            if resp.status_code == 200:
-                try:
-                    data = resp.json()
-                except Exception:
-                    data = {}
-                user = data.get("user")
-                if user and user.get("nickname"):
-                    return _parse_user_object(user, sec_uid)
+        # 1. 检查缓存
+        if _cache_service:
+            cache_key = CacheKeys.author_info(sec_uid)
+            cached = await _cache_service.get(cache_key)
+            if cached:
+                logger.debug(f"Cache hit for author info: {sec_uid}")
+                return cached
 
-            # Fallback: SSR page
-            logger.info(f"API user info failed, trying SSR page for {sec_uid}")
-            return await _fetch_author_from_page(client, sec_uid)
+        # 2. 尝试 API (with a_bogus signing)
+        headers = _build_headers(cookie_str=cookie_str)
+        headers["User-Agent"] = _COMMENT_UA  # Must match a_bogus signing UA
+        params = {
+            "sec_user_id": sec_uid,
+            "publish_video_strategy_type": "2",
+            "device_platform": "webapp",
+            "aid": "6383",
+        }
+
+        # Sign the URL with a_bogus (returns None if signing fails)
+        signed_url = _sign_profile_url(USER_PROFILE_API, params)
+
+        async def _fetch_api():
+            # 限流控制
+            if _rate_limiter:
+                acquired = await _rate_limiter.acquire(wait=True)
+                if not acquired:
+                    logger.warning(f"Rate limit exceeded for author info: {sec_uid}")
+                    return None
+
+            async with _build_client(timeout=15, follow_redirects=False) as client:
+                # If signing failed, skip API entirely and go straight to SSR
+                if signed_url is None:
+                    logger.info(f"签名不可用，直接使用SSR页面: {sec_uid}")
+                    return await _fetch_author_from_page(client, sec_uid, cookie_str=cookie_str)
+
+                api_start = time.time()
+                resp = await client.get(signed_url, headers=headers)
+                api_duration = (time.time() - api_start) * 1000
+
+                # 记录响应时间（用于自适应限流）
+                if _rate_limiter and hasattr(_rate_limiter, 'record_response_time'):
+                    await _rate_limiter.record_response_time(api_duration / 1000)
+
+                # 记录 API 调用
+                if _perf_monitor:
+                    _perf_monitor.record_api_call(
+                        endpoint="user_profile",
+                        method="GET",
+                        duration_ms=api_duration,
+                        success=(resp.status_code == 200),
+                        metadata={"sec_uid": sec_uid}
+                    )
+
+                # 记录成功/失败（用于降级策略）
+                if resp.status_code == 200:
+                    if _rate_limiter:
+                        await _rate_limiter.record_success()
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        data = {}
+                    user = data.get("user")
+                    if user and user.get("nickname"):
+                        return _parse_user_object(user, sec_uid)
+                else:
+                    if _rate_limiter:
+                        await _rate_limiter.record_failure()
+
+                # Fallback: SSR page（延迟5-10秒再请求，给抖音服务器喘息时间）
+                import random as _rnd
+                _fallback_delay = _random_delay()
+                logger.info(f"API未返回有效数据，等待{_fallback_delay:.1f}秒后尝试SSR页面: {sec_uid}")
+                await asyncio.sleep(_fallback_delay)
+                return await _fetch_author_from_page(client, sec_uid, cookie_str=cookie_str)
+
+        # 使用并发控制
+        if _concurrency_limiter:
+            result = await _concurrency_limiter.run(_fetch_api())
+        else:
+            result = await _fetch_api()
+
+        success = result is not None
+
+        # 3. 缓存结果
+        if result and _cache_service:
+            await _cache_service.set(CacheKeys.author_info(sec_uid), result, ttl=3600)
+
+        return result
 
     except Exception as e:
+        error_msg = str(e)
         logger.error(f"Failed to fetch author info for {sec_uid}: {e}")
+    finally:
+        # 记录整体性能
+        if _perf_monitor:
+            total_duration = (time.time() - start_time) * 1000
+            _perf_monitor.record_api_call(
+                endpoint="fetch_author_info",
+                method="GET",
+                duration_ms=total_duration,
+                success=success,
+                error=error_msg,
+                metadata={"sec_uid": sec_uid}
+            )
+
     return None
 
 
-async def _fetch_author_from_page(client: httpx.AsyncClient, sec_uid: str) -> Optional[Dict[str, Any]]:
+async def _fetch_author_from_page(
+    client: httpx.AsyncClient, sec_uid: str, cookie_str: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """Scrape author info from the SSR profile page."""
-    headers = _build_headers(for_page=True)
+    headers = _build_headers(for_page=True, cookie_str=cookie_str, rotate_ua=True)
     try:
         resp = await client.get(f"https://www.douyin.com/user/{sec_uid}", headers=headers)
         if resp.status_code != 200:
@@ -187,6 +401,7 @@ def _parse_user_object(user: dict, sec_uid: str) -> Dict[str, Any]:
 
 async def fetch_all_author_videos(
     sec_uid: str, max_pages: int = 5, cookie_str: Optional[str] = None,
+    known_aweme_ids: Optional[set] = None,
 ) -> List[Dict[str, Any]]:
     """Fetch videos for an author.
 
@@ -196,38 +411,138 @@ async def fetch_all_author_videos(
         cookie_str: Explicit cookie string (from pool). None = use global cookie.
 
     Strategy:
-      1. Try scraping the SSR profile page (most reliable, no anti-bot)
-      2. Fallback to the API endpoint
+      1. Check cache first
+      2. Try scraping the SSR profile page (most reliable, no anti-bot)
+      3. Fallback to the API endpoint
+      4. Cache the result
     """
-    # Strategy 1: SSR page
-    videos = await _fetch_videos_from_page(sec_uid, cookie_str=cookie_str)
-    if videos:
-        logger.info(f"SSR page returned {len(videos)} videos for {sec_uid}")
-        return videos
+    # 熔断器检查
+    if _circuit_breaker and not _circuit_breaker.can_proceed():
+        logger.warning(f"[CircuitBreaker] 熔断中，跳过 video list {sec_uid}")
+        return None
 
-    # Strategy 2: API
-    logger.info(f"SSR video fetch empty, trying API for {sec_uid}")
-    all_videos = []
-    cursor = 0
-    for _ in range(max_pages):
-        result = await _fetch_videos_from_api(sec_uid, max_cursor=cursor, cookie_str=cookie_str)
-        all_videos.extend(result["videos"])
-        if not result["has_more"]:
-            break
-        cursor = result["max_cursor"]
-        await asyncio.sleep(1)
+    start_time = time.time()
+    success = False
+    error_msg = None
+    videos = []
 
-    logger.info(f"API returned {len(all_videos)} videos for {sec_uid}")
-    return all_videos
+    try:
+        # 1. 检查缓存
+        if _cache_service:
+            cache_key = CacheKeys.author_videos(sec_uid)
+            cached = await _cache_service.get(cache_key)
+            if cached:
+                logger.debug(f"Cache hit for author videos: {sec_uid}")
+                return cached
+
+        # 2. Strategy 1: SSR page
+        async def _fetch_ssr():
+            ssr_start = time.time()
+            result = await _fetch_videos_from_page(sec_uid, cookie_str=cookie_str)
+            ssr_duration = (time.time() - ssr_start) * 1000
+
+            if _perf_monitor:
+                _perf_monitor.record_api_call(
+                    endpoint="fetch_videos_ssr",
+                    method="GET",
+                    duration_ms=ssr_duration,
+                    success=len(result) > 0,
+                    metadata={"sec_uid": sec_uid, "videos_count": len(result)}
+                )
+            return result
+
+        # 使用并发控制
+        if _concurrency_limiter:
+            videos = await _concurrency_limiter.run(_fetch_ssr())
+        else:
+            videos = await _fetch_ssr()
+
+        if videos:
+            logger.info(f"SSR page returned {len(videos)} videos for {sec_uid}")
+            success = True
+            # 缓存结果（30分钟）
+            if _cache_service:
+                await _cache_service.set(CacheKeys.author_videos(sec_uid), videos, ttl=1800)
+            return videos
+
+        # 3. Strategy 2: API
+        logger.info(f"SSR video fetch empty, trying API for {sec_uid}")
+        all_videos = []
+        cursor = 0
+        for page_num in range(max_pages):
+            async def _fetch_api_page():
+                api_start = time.time()
+                result = await _fetch_videos_from_api(sec_uid, max_cursor=cursor, cookie_str=cookie_str)
+                api_duration = (time.time() - api_start) * 1000
+
+                if _perf_monitor:
+                    _perf_monitor.record_api_call(
+                        endpoint="fetch_videos_api",
+                        method="GET",
+                        duration_ms=api_duration,
+                        success=len(result["videos"]) > 0,
+                        metadata={"sec_uid": sec_uid, "page": page_num, "videos_count": len(result["videos"])}
+                    )
+                return result
+
+            # 使用并发控制
+            if _concurrency_limiter:
+                result = await _concurrency_limiter.run(_fetch_api_page())
+            else:
+                result = await _fetch_api_page()
+
+            page_videos = result["videos"]
+            if not page_videos:
+                break
+            all_videos.extend(page_videos)
+
+            # 增量早停：整页视频都已在库中，无需继续翻页
+            if known_aweme_ids:
+                page_ids = {str(v.get("aweme_id", "")) for v in page_videos}
+                if page_ids and page_ids.issubset(known_aweme_ids):
+                    logger.info(f"Early stop: page {page_num+1} all known for {sec_uid}")
+                    break
+
+            if not result["has_more"]:
+                break
+            cursor = result["max_cursor"]
+
+        if all_videos:
+            logger.info(f"API returned {len(all_videos)} videos for {sec_uid}")
+            success = True
+            # 缓存结果（30分钟）
+            if _cache_service:
+                await _cache_service.set(CacheKeys.author_videos(sec_uid), all_videos, ttl=1800)
+            return all_videos
+
+        error_msg = "Both SSR and API returned no videos"
+        logger.warning(f"No videos found for {sec_uid}")
+        return []
+
+    except Exception as e:
+        error_msg = str(e)
+        logger.error(f"Error fetching videos for {sec_uid}: {e}")
+        return []
+    finally:
+        total_duration = (time.time() - start_time) * 1000
+        if _perf_monitor:
+            _perf_monitor.record_api_call(
+                endpoint="fetch_all_author_videos",
+                method="GET",
+                duration_ms=total_duration,
+                success=success,
+                error=error_msg,
+                metadata={"sec_uid": sec_uid, "videos_count": len(videos)}
+            )
 
 
 async def _fetch_videos_from_page(
     sec_uid: str, cookie_str: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Extract video list from the SSR profile page's embedded JSON."""
-    headers = _build_headers(for_page=True, cookie_str=cookie_str)
+    headers = _build_headers(for_page=True, cookie_str=cookie_str, rotate_ua=True)
     try:
-        async with httpx.AsyncClient(timeout=20, follow_redirects=True) as client:
+        async with _build_client(timeout=20) as client:
             resp = await client.get(f"https://www.douyin.com/user/{sec_uid}", headers=headers)
             if resp.status_code != 200:
                 logger.warning(f"SSR page returned {resp.status_code}")
@@ -366,7 +681,7 @@ async def _fetch_videos_from_api(
     result = {"videos": [], "has_more": False, "max_cursor": 0}
 
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
+        async with _build_client(timeout=15, follow_redirects=False) as client:
             resp = await client.get(USER_POST_API, params=params, headers=headers)
             if resp.status_code != 200:
                 logger.error(f"Video API returned status {resp.status_code}")
@@ -581,57 +896,119 @@ def _extract_video_url(video_info: Dict[str, Any]) -> str:
     return ""
 
 
-async def fetch_video_detail(aweme_id: str) -> Optional[Dict[str, Any]]:
+async def fetch_video_detail(
+    aweme_id: str, cookie_str: Optional[str] = None, *, bypass_breaker: bool = False,
+) -> Optional[Dict[str, Any]]:
     """Fetch detailed video info including subtitle URL.
 
     The subtitle URL is often only available in the detail API, not the list API.
     This is the key for extracting transcripts.
+
+    Args:
+        aweme_id:       Video ID.
+        cookie_str:     Explicit cookie string (from pool). None = use global cookie.
+        bypass_breaker: If True, skip circuit breaker and rate limiter checks
+                        (used for user-initiated foreground requests).
     """
-    # Strategy 1: API (with full anti-bot params matching USER_POST_API)
-    headers = _build_headers()
-    try:
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
-            resp = await client.get(
-                VIDEO_DETAIL_API,
-                params={
-                    "aweme_id": aweme_id,
-                    "device_platform": "webapp",
-                    "aid": "6383",
-                    "version_code": "170400",
-                    "version_name": "17.4.0",
-                    "publish_video_strategy_type": "2",
-                },
-                headers=headers,
-            )
-            if resp.status_code == 200:
-                try:
-                    data = resp.json()
-                    aweme = data.get("aweme_detail")
-                    if aweme:
-                        result = _extract_detail_info(aweme)
-                        if result:
-                            logger.info(f"Got video detail from API for {aweme_id}")
-                            return result
-                except Exception:
-                    pass
+    # 熔断器检查
+    if not bypass_breaker and _circuit_breaker and not _circuit_breaker.can_proceed():
+        logger.warning(f"[CircuitBreaker] 熔断中，跳过 video detail {aweme_id}")
+        return None
 
-            # Strategy 2: SSR video page
-            logger.info(f"API detail failed, trying SSR page for video {aweme_id}")
-            page_headers = _build_headers(for_page=True)
-            resp = await client.get(
-                f"https://www.douyin.com/video/{aweme_id}",
-                headers=page_headers,
-            )
-            if resp.status_code == 200:
-                result = _extract_detail_from_html(resp.text, aweme_id)
-                if result:
-                    logger.info(f"Got video detail from SSR page for {aweme_id}")
-                    return result
+    # 限流控制
+    if not bypass_breaker and _rate_limiter:
+        acquired = await _rate_limiter.acquire(wait=True)
+        if not acquired:
+            logger.warning(f"Rate limit exceeded for video detail: {aweme_id}")
+            return None
 
-    except Exception as e:
-        logger.error(f"Failed to fetch video detail for {aweme_id}: {e}")
+    async def _do_fetch():
+        headers = _build_headers(cookie_str=cookie_str, rotate_ua=True)
+        try:
+            async with _build_client(timeout=15) as client:
+                resp = await client.get(
+                    VIDEO_DETAIL_API,
+                    params={
+                        "aweme_id": aweme_id,
+                        "device_platform": "webapp",
+                        "aid": "6383",
+                        "version_code": "170400",
+                        "version_name": "17.4.0",
+                        "publish_video_strategy_type": "2",
+                    },
+                    headers=headers,
+                )
 
-    return None
+                body_text = resp.text if resp.status_code == 200 else ""
+
+                if resp.status_code == 200:
+                    try:
+                        data = resp.json()
+                        aweme = data.get("aweme_detail")
+                        if aweme:
+                            result = _extract_detail_info(aweme)
+                            if result:
+                                logger.info(f"Got video detail from API for {aweme_id}")
+                                if _rate_limiter:
+                                    await _rate_limiter.record_success()
+                                if _circuit_breaker:
+                                    await _circuit_breaker.record_success()
+                                return result
+                    except Exception:
+                        pass
+
+                # API 失败，分类并记录
+                failure = classify_failure(resp.status_code, body_text)
+                if failure in (FailureType.ANTI_CRAWL, FailureType.RATE_LIMITED):
+                    if _rate_limiter:
+                        await _rate_limiter.record_failure()
+                    if _circuit_breaker:
+                        await _circuit_breaker.record_failure()
+                    logger.warning(f"[{failure.value}] video detail API failed for {aweme_id}")
+
+                # API→SSR降级前延迟
+                fallback_delay = _random_delay()
+                logger.info(f"API detail failed, waiting {fallback_delay:.1f}s before SSR for {aweme_id}")
+                await asyncio.sleep(fallback_delay)
+
+                # Strategy 2: SSR video page
+                page_headers = _build_headers(for_page=True, cookie_str=cookie_str, rotate_ua=True)
+                resp = await client.get(
+                    f"https://www.douyin.com/video/{aweme_id}",
+                    headers=page_headers,
+                )
+                if resp.status_code == 200:
+                    result = _extract_detail_from_html(resp.text, aweme_id)
+                    if result:
+                        logger.info(f"Got video detail from SSR page for {aweme_id}")
+                        if _rate_limiter:
+                            await _rate_limiter.record_success()
+                        if _circuit_breaker:
+                            await _circuit_breaker.record_success()
+                        return result
+
+                # SSR 也失败了
+                ssr_failure = classify_failure(resp.status_code, resp.text if resp.status_code == 200 else "")
+                if ssr_failure in (FailureType.ANTI_CRAWL, FailureType.RATE_LIMITED):
+                    if _rate_limiter:
+                        await _rate_limiter.record_failure()
+                    if _circuit_breaker:
+                        await _circuit_breaker.record_failure()
+
+        except Exception as e:
+            failure = classify_failure(exception=e)
+            if failure in (FailureType.ANTI_CRAWL, FailureType.RATE_LIMITED):
+                if _circuit_breaker:
+                    await _circuit_breaker.record_failure()
+            logger.error(f"Failed to fetch video detail for {aweme_id}: {e}")
+
+        return None
+
+    # 使用并发控制
+    if _concurrency_limiter:
+        return await _concurrency_limiter.run(_do_fetch())
+    else:
+        return await _do_fetch()
 
 
 def _extract_detail_info(aweme: dict) -> Optional[Dict[str, Any]]:
@@ -779,11 +1156,10 @@ SEARCH_VIDEO_API = "https://www.douyin.com/aweme/v1/web/search/item/"
 SEARCH_USER_API = "https://www.douyin.com/aweme/v1/web/discover/search/"
 SEARCH_SUG_API = "https://www.douyin.com/aweme/v1/web/search/sug/"
 
-# Search pagination config
-_SEARCH_MAX_RETRIES = 3
-_SEARCH_RETRY_DELAY = 2.0
-_SEARCH_PAGE_DELAY = 2.0  # delay between cursor pages
-_SEARCH_MAX_PAGES = 15    # max pages per request (15*20 = 300 cap, typically 150-200 results)
+# Search pagination config（从配置读取）
+def _get_search_max_retries(): return _settings.search_max_retries
+def _get_search_retry_delay(): return _settings.search_retry_delay
+def _get_search_max_pages(): return _settings.search_max_pages
 
 
 async def search_douyin(
@@ -821,18 +1197,22 @@ async def search_douyin(
         return await _search_videos_paginated(keyword, sort_type, publish_time, duration, count, offset)
 
 
-def _build_search_headers() -> Dict[str, str]:
+async def _build_search_headers(cookie_override: Optional[str] = None) -> Dict[str, str]:
     """Build headers specifically for search API.
 
     - Referer points to Douyin search page
     - User-Agent MUST match the one used for a_bogus signing (_COMMENT_UA)
+    - cookie_override: 如果提供，使用此Cookie而不是config中的Cookie
     """
     headers = dict(API_HEADERS)
-    cookie = get_cookie()
+    if cookie_override:
+        cookie = cookie_override
+    else:
+        from app.services.cookie_rotation_service import cookie_manager
+        cookie = await cookie_manager.get_cookie()
     if cookie:
         headers["Cookie"] = cookie
     headers["Referer"] = "https://www.douyin.com/search/"
-    # Override User-Agent to match the one used for a_bogus signing
     headers["User-Agent"] = _COMMENT_UA
     return headers
 
@@ -852,6 +1232,25 @@ def _generate_mstoken() -> str:
         except Exception:
             import base64, secrets
             return base64.b64encode(secrets.token_bytes(96)).decode()[:128]
+
+
+def _sign_profile_url(base_url: str, params: dict) -> Optional[str]:
+    """Sign a profile API URL with a_bogus parameter using f2 library.
+
+    Returns None if signing fails — caller should fall back to SSR directly,
+    not use an unsigned URL (which gets rejected by Douyin).
+    """
+    try:
+        from f2.apps.douyin.utils import ABogusManager
+        signed = ABogusManager.model_2_endpoint(
+            user_agent=_COMMENT_UA,
+            base_endpoint=base_url,
+            params=params,
+        )
+        return signed
+    except Exception as e:
+        logger.warning(f"Profile a_bogus signing failed: {e}, skipping API (will use SSR)")
+        return None
 
 
 def _sign_search_url(base_url: str, params: dict) -> str:
@@ -877,7 +1276,7 @@ def _sign_search_url(base_url: str, params: dict) -> str:
 
 
 async def _search_api_request(
-    client: httpx.AsyncClient,
+    client,
     url: str,
     params: dict,
     headers: dict,
@@ -885,65 +1284,92 @@ async def _search_api_request(
 ) -> Optional[dict]:
     """Make a search API request with retry logic. Returns parsed JSON or None.
 
-    Uses a_bogus signing (required since ~2026-02 Douyin anti-bot upgrade).
-    Falls back to unsigned request if signing fails.
+    Uses curl_cffi to impersonate Chrome TLS fingerprint (bypasses Douyin anti-bot).
+    Falls back to httpx if curl_cffi is not available.
     """
-    for attempt in range(1, _SEARCH_MAX_RETRIES + 1):
+    use_curl_cffi = False
+    try:
+        from curl_cffi.requests import AsyncSession as CurlSession
+        use_curl_cffi = True
+    except ImportError:
+        pass
+
+    for attempt in range(1, _get_search_max_retries() + 1):
         try:
-            # Sign the URL with a_bogus (params encoded into query string)
             signed_url = _sign_search_url(url, params)
 
-            # Use signed URL directly (params already encoded in query string)
-            resp = await client.get(signed_url, headers=headers)
-            if resp.status_code != 200:
-                logger.warning(f"[{label}] attempt {attempt}: HTTP {resp.status_code}")
-                if attempt < _SEARCH_MAX_RETRIES:
-                    await asyncio.sleep(_SEARCH_RETRY_DELAY * attempt)
+            if use_curl_cffi:
+                async with CurlSession() as curl_client:
+                    resp = await curl_client.get(
+                        signed_url, headers=headers,
+                        impersonate="chrome131", timeout=30,
+                    )
+                    status = resp.status_code
+                    try:
+                        data = resp.json()
+                        if not isinstance(data, dict):
+                            data = None
+                    except Exception:
+                        data = None
+            else:
+                resp = await client.get(signed_url, headers=headers)
+                status = resp.status_code
+                data = _safe_json(resp)
+
+            if status != 200:
+                logger.warning(f"[{label}] attempt {attempt}: HTTP {status}")
+                if attempt < _get_search_max_retries():
+                    await asyncio.sleep(min(_random_delay() * (_settings.request_backoff_multiplier ** attempt), _settings.request_backoff_max))
                 continue
 
-            data = _safe_json(resp)
             if not data:
                 logger.warning(f"[{label}] attempt {attempt}: not valid JSON")
-                if attempt < _SEARCH_MAX_RETRIES:
-                    await asyncio.sleep(_SEARCH_RETRY_DELAY * attempt)
+                if attempt < _get_search_max_retries():
+                    await asyncio.sleep(min(_random_delay() * (_settings.request_backoff_multiplier ** attempt), _settings.request_backoff_max))
                 continue
 
             status_code = data.get("status_code", -1)
             if status_code != 0:
                 logger.warning(f"[{label}] attempt {attempt}: API status_code={status_code}")
-                if attempt < _SEARCH_MAX_RETRIES:
-                    await asyncio.sleep(_SEARCH_RETRY_DELAY * attempt)
+                if attempt < _get_search_max_retries():
+                    await asyncio.sleep(min(_random_delay() * (_settings.request_backoff_multiplier ** attempt), _settings.request_backoff_max))
                 continue
 
-            # Check if response has actual data (not just empty shell)
             raw_items = _get_search_raw_items(data)
             has_more = data.get("has_more", 0)
-            if len(raw_items) == 0 and not has_more and attempt < _SEARCH_MAX_RETRIES:
-                # Might be anti-bot empty response — retry once with delay
+            if len(raw_items) == 0 and not has_more and attempt < _get_search_max_retries():
                 logger.warning(
                     f"[{label}] attempt {attempt}: status_code=0 but empty results "
                     f"(global_doodle_config={data.get('global_doodle_config')}, "
                     f"search_nil_info={bool(data.get('search_nil_info'))})"
                 )
-                await asyncio.sleep(_SEARCH_RETRY_DELAY * attempt * 2)
+                await asyncio.sleep(min(_random_delay() * (_settings.request_backoff_multiplier ** (attempt + 1)), _settings.request_backoff_max))
                 continue
+
+            if use_curl_cffi and len(raw_items) > 0:
+                logger.info(f"[{label}] curl_cffi success: {len(raw_items)} items")
 
             return data
 
         except Exception as e:
             logger.warning(f"[{label}] attempt {attempt}: {e}")
-            if attempt < _SEARCH_MAX_RETRIES:
-                await asyncio.sleep(_SEARCH_RETRY_DELAY * attempt)
+            if attempt < _get_search_max_retries():
+                await asyncio.sleep(min(_random_delay() * (_settings.request_backoff_multiplier ** attempt), _settings.request_backoff_max))
 
     return None
 
 
 def _build_search_params(
     keyword: str, sort_type: int = 0, publish_time: int = 0, duration: int = 0, count: int = 20,
+    cookie_override: Optional[str] = None,
 ) -> dict:
-    """Build common search API parameters with msToken and browser fingerprint."""
+    """Build common search API parameters with msToken and browser fingerprint.
+
+    Args:
+        cookie_override: 如果提供，从此Cookie提取参数而不是config中的Cookie
+    """
     is_filter = not (sort_type == 0 and publish_time == 0 and duration == 0)
-    cookie = get_cookie() or ""
+    cookie = cookie_override or get_cookie() or ""
 
     # Extract device fingerprints from cookie (set by browser)
     def _cookie_val(name: str, default: str = "") -> str:
@@ -1001,21 +1427,21 @@ async def _search_videos_paginated(
 ) -> Dict[str, Any]:
     """Search videos using cursor-based pagination.
 
-    Aggregates up to _SEARCH_MAX_PAGES pages internally, with delays
+    Aggregates up to _get_search_max_pages() pages internally, with delays
     between pages to respect rate limits. Returns the full collected result.
     """
-    headers = _build_search_headers()
+    headers = await _build_search_headers()
     result: Dict[str, Any] = {"items": [], "has_more": False, "cursor": 0}
 
-    base_params = _build_search_params(keyword, sort_type, publish_time, duration, count)
+    base_params = _build_search_params(keyword, sort_type, publish_time, duration, count, cookie_override=headers.get("Cookie", ""))
 
     all_items: List[Dict[str, Any]] = []
     cursor = offset
     search_id = ""
 
     try:
-        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
-            for page_num in range(1, _SEARCH_MAX_PAGES + 1):
+        async with _build_client(timeout=120) as client:
+            for page_num in range(1, _get_search_max_pages() + 1):
                 params = {**base_params, "offset": str(cursor)}
                 if search_id:
                     params["search_id"] = search_id
@@ -1060,8 +1486,8 @@ async def _search_videos_paginated(
                 cursor = next_cursor
 
                 # Delay between pages to respect rate limits
-                if page_num < _SEARCH_MAX_PAGES:
-                    await asyncio.sleep(_SEARCH_PAGE_DELAY)
+                if page_num < _get_search_max_pages():
+                    await asyncio.sleep(_random_delay())
 
     except Exception as e:
         logger.error(f"Search pagination failed for '{keyword}': {e}", exc_info=True)
@@ -1076,8 +1502,8 @@ async def _search_videos_paginated(
         logger.warning(f"Search '{keyword}' returned 0 items via API, trying Playwright fallback")
         try:
             from app.services.playwright_search_service import playwright_search
-            cookie_str = get_cookie() or ""
-            pw_items = await playwright_search(keyword, cookie_str, max_pages=_SEARCH_MAX_PAGES, sort_type=sort_type)
+            cookie_str = headers.get("Cookie", "")
+            pw_items = await playwright_search(keyword, cookie_str, max_pages=_get_search_max_pages(), sort_type=sort_type)
             if pw_items:
                 result["items"] = pw_items
                 result["has_more"] = False
@@ -1097,6 +1523,7 @@ async def search_videos_stream(
     duration: int = 0,
     count: int = 20,
     offset: int = 0,
+    db: Optional[Any] = None,  # 新增：数据库session用于获取Cookie池
 ):
     """Async generator that yields search results page by page.
 
@@ -1105,17 +1532,26 @@ async def search_videos_stream(
     Final yield:
         {"done": True, "total": int}
     """
-    headers = _build_search_headers()
+    # 优先从Cookie池获取搜索Cookie
+    cookie_for_search = None
+    if db:
+        from app.services.cookie_pool_service import get_best_cookie_for_search
+        try:
+            cookie_for_search = await get_best_cookie_for_search(db)
+        except Exception as e:
+            logger.warning(f"Failed to get cookie from pool: {e}, falling back to config")
 
-    base_params = _build_search_params(keyword, sort_type, publish_time, duration, count)
+    headers = await _build_search_headers(cookie_override=cookie_for_search)
+
+    base_params = _build_search_params(keyword, sort_type, publish_time, duration, count, cookie_override=cookie_for_search)
 
     total_items = 0
     cursor = offset
     search_id = ""
 
     try:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-            for page_num in range(1, _SEARCH_MAX_PAGES + 1):
+        async with _build_client(timeout=30) as client:
+            for page_num in range(1, _get_search_max_pages() + 1):
                 params = {**base_params, "offset": str(cursor)}
                 if search_id:
                     params["search_id"] = search_id
@@ -1160,9 +1596,9 @@ async def search_videos_stream(
                         }
                         try:
                             from app.services.playwright_search_service import playwright_search_stream
-                            cookie_str = get_cookie() or ""
+                            cookie_str = headers.get("Cookie", "")
                             async for pw_page_data in playwright_search_stream(
-                                keyword, cookie_str, max_pages=_SEARCH_MAX_PAGES, sort_type=sort_type,
+                                keyword, cookie_str, max_pages=_get_search_max_pages(), sort_type=sort_type,
                             ):
                                 yield pw_page_data
                             return  # Playwright handled everything including done signal
@@ -1206,8 +1642,8 @@ async def search_videos_stream(
                     break
 
                 cursor = next_cursor
-                if page_num < _SEARCH_MAX_PAGES:
-                    await asyncio.sleep(_SEARCH_PAGE_DELAY)
+                if page_num < _get_search_max_pages():
+                    await asyncio.sleep(_random_delay())
 
     except Exception as e:
         logger.error(f"Stream search pagination failed for '{keyword}': {e}", exc_info=True)
@@ -1220,7 +1656,7 @@ async def _search_users_api(
     keyword: str, count: int = 20, offset: int = 0,
 ) -> Dict[str, Any]:
     """Search for users. Tries user API first, falls back to video search."""
-    headers = _build_search_headers()
+    headers = await _build_search_headers()
     result: Dict[str, Any] = {"items": [], "has_more": False, "cursor": 0}
 
     base_params = {
@@ -1241,11 +1677,11 @@ async def _search_users_api(
     }
 
     try:
-        async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
+        async with _build_client(timeout=120) as client:
             # Paginate user search until no more results
             all_items: List[Dict[str, Any]] = []
             cursor = offset
-            for page_num in range(1, _SEARCH_MAX_PAGES + 1):
+            for page_num in range(1, _get_search_max_pages() + 1):
                 params = {**base_params, "offset": str(cursor)}
                 data = await _search_api_request(
                     client, SEARCH_USER_API, params, headers,
@@ -1267,8 +1703,8 @@ async def _search_users_api(
                 if not has_more:
                     break
                 cursor = next_cursor
-                if page_num < _SEARCH_MAX_PAGES:
-                    await asyncio.sleep(_SEARCH_PAGE_DELAY)
+                if page_num < _get_search_max_pages():
+                    await asyncio.sleep(_random_delay())
 
             if all_items:
                 result["items"] = all_items
@@ -1417,11 +1853,11 @@ COMMENT_LIST_API = "https://www.douyin.com/aweme/v1/web/comment/list/"
 COMMENT_REPLY_API = "https://www.douyin.com/aweme/v1/web/comment/list/reply/"
 
 _COMMENT_MAX_PAGES = 50  # max pages to fetch (50 * 20 = 1000 comments)
-_COMMENT_PAGE_DELAY = 1.5  # seconds between pages
+_COMMENT_PAGE_DELAY = None  # 已改用 _random_delay()
 _REPLY_FETCH_MIN_DIGG = 0  # fetch replies for all comments that have replies
 _REPLY_MAX_PER_COMMENT = 50  # max replies per comment (paginated)
 _REPLY_MAX_COMMENTS = 200  # max comments to fetch replies for
-_REPLY_PAGE_DELAY = 0.8  # seconds between reply pages
+_REPLY_PAGE_DELAY = None  # 已改用 _random_delay()
 
 # User-Agent used for a_bogus signing (must match request headers exactly)
 _COMMENT_UA = (
@@ -1487,15 +1923,25 @@ def _parse_comment(raw: dict) -> Optional[Dict[str, Any]]:
 
 
 async def fetch_video_comments(
-    aweme_id: str, *, max_pages: int | None = None,
+    aweme_id: str, *, max_pages: Optional[int] = None, full_fetch: bool = False,
 ) -> List[Dict[str, Any]]:
     """Fetch top-level comments for a video, with hot replies for popular comments.
 
     Args:
-        aweme_id:  Video ID.
-        max_pages: Override the global _COMMENT_MAX_PAGES cap (e.g. 5 for auto-collection).
+        aweme_id:   Video ID.
+        max_pages:  Override the global _COMMENT_MAX_PAGES cap (e.g. 5 for auto-collection).
+        full_fetch: If True, fetch all pages until has_more=0 (ignores max_pages).
+                    Used for manual full-sync triggers.
     """
-    effective_max_pages = max_pages or _COMMENT_MAX_PAGES
+    # 熔断器检查
+    if _circuit_breaker and not _circuit_breaker.can_proceed():
+        logger.warning(f"[CircuitBreaker] 熔断中，跳过 comments {aweme_id}")
+        return []
+
+    if full_fetch:
+        effective_max_pages = 9999  # effectively unlimited
+    else:
+        effective_max_pages = max_pages or _COMMENT_MAX_PAGES
     headers = _build_headers()
     # Override User-Agent to match the one used for signing
     headers["User-Agent"] = _COMMENT_UA
@@ -1517,7 +1963,7 @@ async def fetch_video_comments(
     }
 
     try:
-        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+        async with _build_client(timeout=30) as client:
             cursor = 0
             empty_streak = 0
 
@@ -1535,7 +1981,7 @@ async def fetch_video_comments(
                     empty_streak += 1
                     if empty_streak >= 2:
                         break
-                    await asyncio.sleep(_COMMENT_PAGE_DELAY)
+                    await asyncio.sleep(_random_delay())
                     continue
 
                 if not data:
@@ -1546,7 +1992,7 @@ async def fetch_video_comments(
                     empty_streak += 1
                     if empty_streak >= 2:
                         break
-                    await asyncio.sleep(_COMMENT_PAGE_DELAY)
+                    await asyncio.sleep(_random_delay())
                     continue
 
                 raw_comments = data.get("comments", [])
@@ -1589,7 +2035,7 @@ async def fetch_video_comments(
 
                 cursor = next_cursor
                 if page_num < effective_max_pages:
-                    await asyncio.sleep(_COMMENT_PAGE_DELAY)
+                    await asyncio.sleep(_random_delay())
 
             # Try to fetch additional replies via reply API for comments
             # that have more replies than what was inlined
@@ -1658,7 +2104,7 @@ async def _fetch_comment_replies(
         }
 
         try:
-            await asyncio.sleep(_REPLY_PAGE_DELAY)
+            await asyncio.sleep(_random_delay())
             signed_url = _sign_comment_url(COMMENT_REPLY_API, params)
             resp = await client.get(signed_url, headers=headers)
             data = _safe_json(resp)
@@ -1764,7 +2210,7 @@ async def fetch_search_suggestions(keyword: str) -> Dict[str, Any]:
     This is a lightweight single-request call (no retries, short timeout)
     designed for real-time autocomplete. Must respond within ~1s.
     """
-    headers = _build_search_headers()
+    headers = await _build_search_headers()
     sug_list: List[str] = []
     seen: set = set()
 
@@ -1785,7 +2231,7 @@ async def fetch_search_suggestions(keyword: str) -> Dict[str, Any]:
             "version_name": "17.4.0",
         }
         signed_url = _sign_search_url(SEARCH_SUG_API, sug_params)
-        async with httpx.AsyncClient(timeout=5, follow_redirects=True) as client:
+        async with _build_client(timeout=5) as client:
             resp = await client.get(signed_url, headers=headers)
             if resp.status_code == 200:
                 data = _safe_json(resp)

@@ -31,11 +31,18 @@ from typing import Any, Dict, List, Optional, AsyncGenerator
 
 logger = logging.getLogger(__name__)
 
-# Browser launch config
+# Browser launch config — stealth-optimized to avoid bot detection
 _BROWSER_ARGS = [
     "--disable-blink-features=AutomationControlled",
     "--disable-features=IsolateOrigins,site-per-process",
     "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-infobars",
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "--disable-backgrounding-occluded-windows",
+    "--lang=zh-CN",
+    "--window-size=1440,900",
 ]
 
 
@@ -70,6 +77,37 @@ def _find_chromium_executable() -> Optional[str]:
     return None
 
 _VIEWPORT = {"width": 1440, "height": 900}
+
+
+def _detect_local_proxy() -> Optional[str]:
+    """Auto-detect local proxy (Clash/Surge/etc) on common ports.
+
+    When system proxy hijacks DNS (198.18.x.x fake IPs), curl/httpx work
+    via transparent proxy but Chromium's own DNS fails. This detects
+    the proxy so Playwright can use it explicitly.
+
+    TEMPORARILY DISABLED: Proxy causes captcha on Douyin.
+    """
+    logger.info("[Playwright] Proxy detection disabled - using direct connection")
+    return None
+
+    import socket
+    # Only check 127.0.0.1 for local environment
+    hosts = ["127.0.0.1"]
+    ports = [7897, 7890, 7891, 1087, 8888, 1080]
+    for host in hosts:
+        for port in ports:
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(0.5)
+                s.connect((host, port))
+                s.close()
+                proxy = f"http://{host}:{port}"
+                logger.info(f"[Playwright] Auto-detected local proxy: {proxy}")
+                return proxy
+            except Exception:
+                pass
+    return None
 _USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -95,16 +133,42 @@ def _parse_cookie_string(cookie_str: str) -> List[Dict[str, Any]]:
 
 
 async def _launch_browser_context(pw, cookie_str: str, headless: bool = False):
-    """Launch a Chromium browser with stealth settings and cookie injection.
+    """Launch a browser with stealth settings and cookie injection.
 
+    Prefers system Chrome over Playwright's Chromium to reduce bot detection.
     Default headed (visible) so the user can solve captchas directly.
     Returns (browser, context, page).
     """
-    exe_path = _find_chromium_executable()
-    launch_kwargs: dict = {"headless": headless, "args": _BROWSER_ARGS}
+    # Prefer system Chrome (less likely to be detected as automation)
+    import os
+    system_chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    exe_path = None
+    if os.path.exists(system_chrome):
+        exe_path = system_chrome
+        logger.info(f"[Playwright] Using system Chrome (headless={headless})")
+    else:
+        exe_path = _find_chromium_executable()
+        if exe_path:
+            logger.info(f"[Playwright] Using Playwright Chromium at: {exe_path} (headless={headless})")
+
+    launch_kwargs: dict = {"headless": headless, "args": _BROWSER_ARGS, "channel": "chrome" if not exe_path else None}
     if exe_path:
         launch_kwargs["executable_path"] = exe_path
-        logger.info(f"[Playwright] Using Chromium at: {exe_path} (headless={headless})")
+        launch_kwargs.pop("channel", None)
+
+    # Add proxy if configured, or auto-detect local proxy
+    # (needed when system proxy hijacks DNS, making Chromium unable to connect directly)
+    proxy_url = None
+    try:
+        from app.config import get_proxy_url
+        proxy_url = get_proxy_url()
+    except Exception:
+        pass
+    if not proxy_url:
+        proxy_url = _detect_local_proxy()
+    if proxy_url:
+        launch_kwargs["proxy"] = {"server": proxy_url}
+        logger.info(f"[Playwright] Using proxy: {proxy_url}")
 
     browser = await pw.chromium.launch(**launch_kwargs)
     context = await browser.new_context(
@@ -117,12 +181,98 @@ async def _launch_browser_context(pw, cookie_str: str, headless: bool = False):
         cookies = _parse_cookie_string(cookie_str)
         await context.add_cookies(cookies)
 
-    # Stealth: Remove automation flags
+    # Stealth: Comprehensive anti-detection for Douyin's bot detection system
     await context.add_init_script("""
-        Object.defineProperty(navigator, 'webdriver', { get: () => false });
-        window.chrome = { runtime: {}, loadTimes: function(){}, csi: function(){} };
-        Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-        Object.defineProperty(navigator, 'languages', { get: () => ['zh-CN', 'zh', 'en'] });
+        // 1. Hide webdriver flag
+        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+        // Also delete from prototype chain
+        delete navigator.__proto__.webdriver;
+
+        // 2. Fake chrome object (real Chrome has this)
+        window.chrome = {
+            runtime: { id: undefined, connect: function(){}, sendMessage: function(){} },
+            loadTimes: function(){ return {}; },
+            csi: function(){ return {}; },
+            app: { isInstalled: false, InstallState: { DISABLED: 'disabled', INSTALLED: 'installed', NOT_INSTALLED: 'not_installed' }, RunningState: { CANNOT_RUN: 'cannot_run', READY_TO_RUN: 'ready_to_run', RUNNING: 'running' } },
+        };
+
+        // 3. Fake plugins (headless Chrome has 0 plugins — a red flag)
+        Object.defineProperty(navigator, 'plugins', {
+            get: () => {
+                const plugins = [
+                    { name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer', description: 'Portable Document Format', length: 1 },
+                    { name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai', description: '', length: 1 },
+                    { name: 'Native Client', filename: 'internal-nacl-plugin', description: '', length: 2 },
+                ];
+                plugins.refresh = function(){};
+                plugins.item = function(i){ return this[i] || null; };
+                plugins.namedItem = function(name){ return this.find(p => p.name === name) || null; };
+                return plugins;
+            }
+        });
+        Object.defineProperty(navigator, 'mimeTypes', {
+            get: () => {
+                const mt = [
+                    { type: 'application/pdf', suffixes: 'pdf', description: 'Portable Document Format', enabledPlugin: navigator.plugins[0] },
+                ];
+                mt.item = function(i){ return this[i] || null; };
+                mt.namedItem = function(name){ return this.find(m => m.type === name) || null; };
+                return mt;
+            }
+        });
+
+        // 4. Fix languages
+        Object.defineProperty(navigator, 'languages', { get: () => ['zh-CN', 'zh', 'en-US', 'en'] });
+        Object.defineProperty(navigator, 'language', { get: () => 'zh-CN' });
+
+        // 5. Fix permissions API
+        const originalQuery = window.navigator.permissions?.query;
+        if (originalQuery) {
+            window.navigator.permissions.query = (parameters) => (
+                parameters.name === 'notifications' ?
+                Promise.resolve({ state: Notification.permission }) :
+                originalQuery(parameters)
+            );
+        }
+
+        // 6. Fake WebGL vendor/renderer (headless gives "Google SwiftShader" — a red flag)
+        const getParam = WebGLRenderingContext.prototype.getParameter;
+        WebGLRenderingContext.prototype.getParameter = function(p) {
+            if (p === 37445) return 'Intel Inc.';
+            if (p === 37446) return 'Intel Iris OpenGL Engine';
+            return getParam.call(this, p);
+        };
+        if (typeof WebGL2RenderingContext !== 'undefined') {
+            const getParam2 = WebGL2RenderingContext.prototype.getParameter;
+            WebGL2RenderingContext.prototype.getParameter = function(p) {
+                if (p === 37445) return 'Intel Inc.';
+                if (p === 37446) return 'Intel Iris OpenGL Engine';
+                return getParam2.call(this, p);
+            };
+        }
+
+        // 7. Fix connection rtt (headless may expose rtt=0)
+        if (navigator.connection) {
+            Object.defineProperty(navigator.connection, 'rtt', { get: () => 50 });
+        }
+
+        // 8. Fix platform and hardware fingerprint
+        Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel' });
+        Object.defineProperty(navigator, 'maxTouchPoints', { get: () => 0 });
+        Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8 });
+        Object.defineProperty(navigator, 'deviceMemory', { get: () => 8 });
+
+        // 9. Fix screen properties
+        Object.defineProperty(screen, 'colorDepth', { get: () => 24 });
+        Object.defineProperty(screen, 'pixelDepth', { get: () => 24 });
+
+        // 10. Prevent toString detection (some sites check if functions are native)
+        const _origToString = Function.prototype.toString;
+        Function.prototype.toString = function() {
+            if (this === Function.prototype.toString) return 'function toString() { [native code] }';
+            if (this === navigator.permissions?.query) return 'function query() { [native code] }';
+            return _origToString.call(this);
+        };
     """)
 
     page = await context.new_page()
@@ -131,7 +281,7 @@ async def _launch_browser_context(pw, cookie_str: str, headless: bool = False):
 
 async def _browser_fetch_search(
     page, keyword: str, offset: int = 0, sort_type: int = 0,
-    count: int = 15, search_id: str = "",
+    count: int = 15, search_id: str = "", publish_time: int = 0,
 ) -> Optional[dict]:
     """Execute Douyin search using the CORRECT endpoint and parameters.
 
@@ -143,7 +293,7 @@ async def _browser_fetch_search(
       5. count=15, list_type=multi, search_channel=aweme_general
     """
     js_code = """
-    ([keyword, offset, sortType, count, searchId]) => {
+    ([keyword, offset, sortType, count, searchId, publishTime]) => {
         return new Promise((resolve, reject) => {
             // Get msToken from localStorage (where Douyin's JS stores it)
             const msToken = window.localStorage.getItem('xmst') || '';
@@ -187,10 +337,10 @@ async def _browser_fetch_search(
             if (msToken) params.set('msToken', msToken);
 
             // Sort/time filters
-            if (sortType > 0) {
+            if (sortType > 0 || publishTime > 0) {
                 params.set('filter_selected', JSON.stringify({
-                    sort_type: String(sortType),
-                    publish_time: '0'
+                    sort_type: String(sortType || 0),
+                    publish_time: String(publishTime || 0)
                 }));
                 params.set('is_filter_search', '1');
             }
@@ -218,7 +368,7 @@ async def _browser_fetch_search(
         # is silently blocked (e.g., Douyin TCP-level blocking), the XHR timeout
         # may never fire and page.evaluate() would hang forever.
         data = await asyncio.wait_for(
-            page.evaluate(js_code, [keyword, offset, sort_type, count, search_id]),
+            page.evaluate(js_code, [keyword, offset, sort_type, count, search_id, publish_time]),
             timeout=25.0,
         )
         return data if isinstance(data, dict) else None
@@ -230,12 +380,255 @@ async def _browser_fetch_search(
         return None
 
 
+async def _extract_ssr_search_results(page) -> List[Dict[str, Any]]:
+    """Extract search results from the SSR-rendered DOM.
+
+    When Douyin serves search results to guest cookies, the data is embedded
+    in the page HTML (SSR) rather than fetched via XHR. This function extracts
+    results from:
+      1. __RENDER_DATA__ script tag (JSON embedded in page)
+      2. DOM elements (video cards) as fallback
+    """
+    items = []
+
+    # Strategy 1: Extract from RENDER_DATA (Douyin embeds SSR data as JSON)
+    try:
+        render_data = await page.evaluate("""() => {
+            // Douyin embeds search results in a script tag with id RENDER_DATA
+            const el = document.getElementById('RENDER_DATA');
+            if (el) {
+                try {
+                    return JSON.parse(decodeURIComponent(el.textContent));
+                } catch(e) {
+                    return null;
+                }
+            }
+            // Also try __NEXT_DATA__ (some pages use this)
+            const nextEl = document.getElementById('__NEXT_DATA__');
+            if (nextEl) {
+                try { return JSON.parse(nextEl.textContent); }
+                catch(e) { return null; }
+            }
+            return null;
+        }""")
+
+        if render_data and isinstance(render_data, dict):
+            logger.info(f"[SSR] Found RENDER_DATA with keys: {list(render_data.keys())[:5]}")
+            # Deep-dive into searchProps
+            search_props = render_data.get("app", {}).get("searchProps", {})
+            if search_props:
+                logger.info(f"[SSR] searchProps keys: {list(search_props.keys())[:15]}")
+                # Log deeper structure
+                for sk, sv in search_props.items():
+                    if isinstance(sv, dict):
+                        logger.info(f"[SSR] searchProps.{sk} keys: {list(sv.keys())[:10]}")
+                    elif isinstance(sv, list):
+                        logger.info(f"[SSR] searchProps.{sk} is list with {len(sv)} items")
+                        if sv and isinstance(sv[0], dict):
+                            logger.info(f"[SSR] searchProps.{sk}[0] keys: {list(sv[0].keys())[:10]}")
+
+            # Search through all keys for aweme data
+            aweme_list = _find_aweme_list_in_ssr(render_data)
+            if aweme_list:
+                logger.info(f"[SSR] Found aweme list with {len(aweme_list)} items")
+                for aweme in aweme_list:
+                    item = _parse_ssr_aweme(aweme)
+                    if item:
+                        items.append(item)
+                logger.info(f"[SSR] Extracted {len(items)} items from RENDER_DATA")
+                return items
+            else:
+                logger.info("[SSR] No aweme list found in standard structure, trying searchProps directly")
+                # Try to find items in searchProps
+                if search_props:
+                    aweme_list = _find_aweme_list_in_ssr(search_props)
+                    if aweme_list:
+                        for aweme in aweme_list:
+                            item = _parse_ssr_aweme(aweme)
+                            if item:
+                                items.append(item)
+                        if items:
+                            logger.info(f"[SSR] Extracted {len(items)} items from searchProps")
+                            return items
+    except Exception as e:
+        logger.debug(f"[SSR] RENDER_DATA extraction failed: {e}")
+
+    # Strategy 2: Parse DOM elements (search result cards)
+    try:
+        dom_items = await page.evaluate("""() => {
+            const results = [];
+            // Douyin search result cards
+            const cards = document.querySelectorAll(
+                '[class*="search-result-card"], [class*="SearchResult"], ' +
+                '[class*="videoList"] li, [class*="video-card"], ' +
+                'ul[class*="list"] > li[class*="item"], ' +
+                'div[data-e2e="scroll-list"] > ul > li'
+            );
+            for (const card of cards) {
+                const link = card.querySelector('a[href*="/video/"]');
+                if (!link) continue;
+
+                const href = link.getAttribute('href') || '';
+                const match = href.match(/\\/video\\/(\\d+)/);
+                if (!match) continue;
+
+                const aweme_id = match[1];
+                const title = card.querySelector('[class*="title"], [class*="desc"], p')?.textContent?.trim() || '';
+                const nickname = card.querySelector('[class*="author"], [class*="nickname"], [class*="userName"]')?.textContent?.trim() || '';
+                const avatar = card.querySelector('img[class*="avatar"]')?.src || '';
+
+                // Try to extract stats
+                const statsText = card.textContent || '';
+                const playMatch = statsText.match(/(\\d+(?:\\.\\d+)?)[万w]?\\s*(?:播放|次)/);
+                const likeMatch = statsText.match(/(\\d+(?:\\.\\d+)?)[万w]?\\s*(?:赞|点赞)/);
+
+                results.push({
+                    aweme_id: aweme_id,
+                    desc: title,
+                    nickname: nickname,
+                    avatar_url: avatar,
+                    play_count_text: playMatch ? playMatch[0] : '',
+                    like_count_text: likeMatch ? likeMatch[0] : '',
+                    url: 'https://www.douyin.com/video/' + aweme_id,
+                });
+            }
+            return results;
+        }""")
+
+        if dom_items:
+            for d in dom_items:
+                items.append({
+                    "aweme_id": d.get("aweme_id", ""),
+                    "desc": d.get("desc", ""),
+                    "author": {
+                        "uid": "",
+                        "sec_uid": "",
+                        "nickname": d.get("nickname", ""),
+                        "avatar_url": d.get("avatar_url", ""),
+                        "follower_count": 0,
+                    },
+                    "play_count": _parse_count_text(d.get("play_count_text", "")),
+                    "digg_count": _parse_count_text(d.get("like_count_text", "")),
+                    "comment_count": 0,
+                    "share_count": 0,
+                    "collect_count": 0,
+                    "duration": 0,
+                    "cover_url": "",
+                    "video_url": "",
+                    "create_time": 0,
+                    "publish_time": 0,
+                    "url": d.get("url", ""),
+                    "_result_type": "video",
+                    "_source": "playwright_ssr",
+                })
+            logger.info(f"[SSR] Extracted {len(items)} items from DOM")
+    except Exception as e:
+        logger.debug(f"[SSR] DOM extraction failed: {e}")
+
+    return items
+
+
+def _find_aweme_list_in_ssr(data: dict, depth: int = 0) -> list:
+    """Recursively search for aweme/video list in SSR data structure."""
+    if depth > 5:
+        return []
+
+    # Direct keys that might contain search results
+    for key in ("aweme_list", "data", "awemeList", "videoList", "items"):
+        val = data.get(key)
+        if isinstance(val, list) and len(val) > 0:
+            # Check if items look like aweme data
+            first = val[0] if val else {}
+            if isinstance(first, dict) and ("aweme_id" in first or "awemeId" in first or "aweme_info" in first):
+                return val
+
+    # Recurse into sub-dicts
+    for key, val in data.items():
+        if isinstance(val, dict):
+            result = _find_aweme_list_in_ssr(val, depth + 1)
+            if result:
+                return result
+        elif isinstance(val, list) and len(val) > 0 and isinstance(val[0], dict):
+            # Check if this list contains aweme-like items
+            first = val[0]
+            if "aweme_id" in first or "awemeId" in first or "aweme_info" in first:
+                return val
+
+    return []
+
+
+def _parse_ssr_aweme(aweme: dict) -> Optional[Dict[str, Any]]:
+    """Parse a single aweme item from SSR data."""
+    # Handle wrapper {type: 1, aweme_info: {...}}
+    if "aweme_info" in aweme:
+        aweme = aweme["aweme_info"]
+
+    aweme_id = str(aweme.get("aweme_id", "") or aweme.get("awemeId", ""))
+    if not aweme_id:
+        return None
+
+    desc = aweme.get("desc", "")
+    author = aweme.get("author", {})
+    stats = aweme.get("statistics", {}) or aweme.get("stats", {})
+    video = aweme.get("video", {})
+
+    cover_url = ""
+    cover_obj = video.get("cover", {}) or video.get("origin_cover", {})
+    if cover_obj:
+        url_list = cover_obj.get("url_list", [])
+        if url_list:
+            cover_url = url_list[0]
+
+    duration = video.get("duration", 0)
+    if duration and duration > 1000:
+        duration = duration // 1000
+
+    return {
+        "aweme_id": aweme_id,
+        "desc": desc,
+        "author": {
+            "uid": str(author.get("uid", "")),
+            "sec_uid": author.get("sec_uid", ""),
+            "nickname": author.get("nickname", ""),
+            "avatar_url": (author.get("avatar_thumb", {}) or {}).get("url_list", [""])[0] if author.get("avatar_thumb") else "",
+            "follower_count": author.get("follower_count", 0),
+        },
+        "play_count": stats.get("play_count", 0),
+        "digg_count": stats.get("digg_count", 0),
+        "comment_count": stats.get("comment_count", 0),
+        "share_count": stats.get("share_count", 0),
+        "collect_count": stats.get("collect_count", 0),
+        "duration": duration,
+        "cover_url": cover_url,
+        "video_url": "",
+        "create_time": aweme.get("create_time", 0),
+        "publish_time": aweme.get("create_time", 0),
+        "url": f"https://www.douyin.com/video/{aweme_id}",
+        "_result_type": "video",
+        "_source": "playwright_ssr",
+    }
+
+
+def _parse_count_text(text: str) -> int:
+    """Parse count text like '1.2万' to integer."""
+    if not text:
+        return 0
+    text = text.strip()
+    m = re.match(r'([\d.]+)\s*[万w]', text)
+    if m:
+        return int(float(m.group(1)) * 10000)
+    m = re.match(r'(\d+)', text)
+    if m:
+        return int(m.group(1))
+    return 0
+
+
 async def playwright_search(
     keyword: str,
     cookie_str: str,
     max_pages: int = 10,
     sort_type: int = 0,
-    timeout_ms: int = 20000,
+    timeout_ms: int = 45000,
 ) -> List[Dict[str, Any]]:
     """Search Douyin using a headless browser with XHR.
 
@@ -527,62 +920,122 @@ async def _detect_page_state(page) -> str:
     return "unknown"
 
 
+async def _simulate_human_behavior(page):
+    """Simulate realistic human browsing behavior to avoid bot detection.
+
+    Performs random mouse movements, scrolls, and pauses that mimic
+    a real user landing on Douyin's homepage for the first time.
+    """
+    try:
+        # Random initial pause (like a user seeing the page load)
+        await page.wait_for_timeout(random.randint(500, 1200))
+
+        # Move mouse to a random position (real users move mouse immediately)
+        await page.mouse.move(
+            random.randint(300, 800),
+            random.randint(200, 500),
+            steps=random.randint(5, 15),  # smooth movement
+        )
+        await page.wait_for_timeout(random.randint(200, 600))
+
+        # Small scroll down (like reading the page)
+        await page.mouse.wheel(0, random.randint(100, 300))
+        await page.wait_for_timeout(random.randint(300, 800))
+
+        # Another mouse move
+        await page.mouse.move(
+            random.randint(400, 1000),
+            random.randint(100, 400),
+            steps=random.randint(3, 10),
+        )
+        await page.wait_for_timeout(random.randint(200, 500))
+
+        # Scroll back up slightly
+        await page.mouse.wheel(0, random.randint(-150, -50))
+        await page.wait_for_timeout(random.randint(300, 700))
+
+    except Exception as e:
+        logger.debug(f"[Playwright] Human simulation minor error (non-fatal): {e}")
+
+
 async def _establish_session(page, keyword: str, timeout_ms: int) -> str:
     """Navigate to Douyin and establish a valid session for search.
 
-    Three-tier strategy:
-      1. Homepage first (safest, avoids captcha)
-      2. If homepage fails, try search page directly
+    Strategy:
+      1. Load homepage first (warm up session, get cookies)
+      2. Navigate to search page
       3. If captcha detected, report clearly
 
+    NOTE: Search requires real user cookies. Guest cookies cannot access
+    Douyin's search feature (the page stays on /jingxuan for guests).
+
     Returns:
-        "homepage"  — session established from homepage
-        "search"    — session established from search page (includes initial results)
-        "captcha"   — captcha/login detected, user must resolve manually
+        "homepage"  — session on homepage, will use XHR for search
+        "search"    — on search results page
+        "captcha"   — captcha/login detected
         "login"     — login page detected
         "error"     — navigation failure
     """
-    # ── Tier 1: Navigate to homepage (safe — rarely triggers captcha) ──
+    # ── Step 1: Load homepage to warm up session ──
     try:
-        logger.info("[Playwright/stream] Tier 1: Navigating to homepage...")
+        logger.info("[Playwright/stream] Step 1: Loading homepage...")
         await page.goto("https://www.douyin.com", wait_until="domcontentloaded", timeout=timeout_ms)
-        await page.wait_for_timeout(800)
+
+        # Brief human-like pause
+        await _simulate_human_behavior(page)
 
         page_state = await _detect_page_state(page)
         if page_state == "captcha":
-            logger.warning("[Playwright/stream] Captcha detected even on homepage!")
+            logger.warning("[Playwright/stream] Captcha detected on homepage — returning immediately for caller to handle")
             return "captcha"
         if page_state == "login":
-            logger.warning("[Playwright/stream] Login required on homepage!")
+            logger.warning("[Playwright/stream] Login required!")
             return "login"
 
         title = await page.title()
         logger.info(f"[Playwright/stream] Homepage loaded: '{title}'")
-        return "homepage"
 
     except Exception as e:
-        logger.error(f"[Playwright/stream] Homepage navigation failed: {e}")
+        logger.error(f"[Playwright/stream] Homepage failed: {e}")
 
-    # ── Tier 2: Try search page directly ──
-    try:
-        logger.info("[Playwright/stream] Tier 2: Navigating to search page...")
-        search_url = f"https://www.douyin.com/search/{keyword}?type=general"
-        await page.goto(search_url, wait_until="domcontentloaded", timeout=timeout_ms)
-        await page.wait_for_timeout(1500)
+    # ── Step 2: Navigate to search page ──
+    # Guest cookies use /jingxuan/search/ path; logged-in users use /search/
+    # Try the guest-friendly path first, then the standard path
+    import urllib.parse
+    encoded_keyword = urllib.parse.quote(keyword)
 
-        page_state = await _detect_page_state(page)
-        if page_state == "captcha":
-            logger.warning("[Playwright/stream] Captcha detected on search page")
-            return "captcha"
-        if page_state == "login":
-            logger.warning("[Playwright/stream] Login required on search page")
-            return "login"
+    search_urls = [
+        f"https://www.douyin.com/jingxuan/search/{encoded_keyword}?type=general",
+        f"https://www.douyin.com/search/{encoded_keyword}?type=general",
+    ]
 
-        return "search"
+    for search_url in search_urls:
+        try:
+            logger.info(f"[Playwright/stream] Step 2: Navigating to {search_url}")
+            await page.goto(search_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            await page.wait_for_timeout(random.randint(2000, 4000))
 
-    except Exception as e:
-        logger.error(f"[Playwright/stream] Search page navigation failed: {e}")
-        return "error"
+            page_state = await _detect_page_state(page)
+            current_url = page.url
+            logger.info(f"[Playwright/stream] Page state={page_state}, URL={current_url}")
+
+            if page_state == "captcha":
+                logger.warning(f"[Playwright/stream] Captcha on {search_url} — returning for caller to handle")
+                return "captcha"
+            if page_state == "login":
+                logger.warning(f"[Playwright/stream] Login required on {search_url}")
+                continue
+
+            if "/search/" in current_url:
+                return "search"
+
+            logger.info(f"[Playwright/stream] Redirected to {current_url}, trying next URL...")
+        except Exception as e:
+            logger.error(f"[Playwright/stream] Navigation to {search_url} failed: {e}")
+
+    # All URLs failed
+    logger.error("[Playwright/stream] All search URL formats failed")
+    return "captcha"
 
 
 async def playwright_search_stream(
@@ -590,7 +1043,8 @@ async def playwright_search_stream(
     cookie_str: str,
     max_pages: int = 5,
     sort_type: int = 0,
-    timeout_ms: int = 20000,
+    timeout_ms: int = 45000,
+    publish_time: int = 0,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Stream search results via HEADLESS browser + XHR injection.
 
@@ -617,11 +1071,27 @@ async def playwright_search_stream(
     total_items = 0
     browser = None
 
+    # Intercept search API responses from the page's own JavaScript
+    _intercepted_responses: list = []
+
+    async def _on_search_response(response):
+        """Capture Douyin's own search API responses."""
+        url = response.url
+        if "search/single" not in url and "search/item" not in url:
+            return
+        try:
+            body = await response.json()
+            if isinstance(body, dict):
+                _intercepted_responses.append(body)
+                logger.info(f"[Playwright/intercept] Captured search API response ({len(body.get('data', []))} data items)")
+        except Exception:
+            pass
+
     try:
         async with async_playwright() as p:
             try:
                 browser, context, page = await asyncio.wait_for(
-                    _launch_browser_context(p, cookie_str, headless=True),
+                    _launch_browser_context(p, cookie_str, headless=False),
                     timeout=30.0,
                 )
             except asyncio.TimeoutError:
@@ -630,27 +1100,68 @@ async def playwright_search_stream(
                 yield {"done": True, "total": 0}
                 return
 
+            # Register response listener BEFORE establishing session
+            # so we capture API responses during search page navigation
+            page.on("response", _on_search_response)
+
             try:
                 session_type = await asyncio.wait_for(
                     _establish_session(page, keyword, timeout_ms),
-                    timeout=60.0,
+                    timeout=180.0,
                 )
             except asyncio.TimeoutError:
-                logger.error("[Playwright/stream] Session establishment timed out (60s)")
-                yield {"error": True, "message": "连接抖音超时（60s），请检查网络或稍后重试"}
+                logger.error("[Playwright/stream] Session establishment timed out (180s)")
+                yield {"error": True, "message": "连接抖音超时（180s），请检查网络或稍后重试"}
                 await browser.close()
                 yield {"done": True, "total": 0}
                 return
 
             if session_type in ("captcha", "login"):
-                logger.warning(f"[Playwright/stream] Cookie expired — {session_type} detected in headless mode")
-                await browser.close()
-                yield {
-                    "cookie_expired": True,
-                    "message": "Cookie 已失效，请点击「获取 Cookie」按钮在浏览器中重新登录验证",
-                }
-                yield {"done": True, "total": 0}
-                return
+                # Determine if using guest cookie (search requires real user cookie)
+                is_real_user = cookie_str and ("sessionid" in cookie_str or "passport_csrf_token" in cookie_str)
+                if not is_real_user:
+                    msg = "搜索功能需要用户 Cookie，请在设置页「Cookie 池管理」中添加真实账号"
+                    logger.warning("[Playwright/stream] Guest cookie cannot access search — need real user cookie")
+                    await browser.close()
+                    yield {"cookie_expired": True, "message": msg}
+                    yield {"done": True, "total": 0}
+                    return
+
+                # Real user cookie but needs verification — wait for user to solve in headed browser
+                logger.info(f"[Playwright/stream] {session_type} detected, waiting for user to solve in browser...")
+                yield {"captcha_required": True, "message": "检测到验证码，请在弹出的浏览器窗口中完成验证（最多等待180秒）"}
+
+                resolved = await _wait_for_captcha_resolution(page, keyword, timeout_ms, max_wait=180)
+                if not resolved:
+                    logger.warning("[Playwright/stream] Captcha not resolved in 180s")
+                    await browser.close()
+                    yield {"error": True, "message": "验证码超时未完成，请重试搜索"}
+                    yield {"done": True, "total": 0}
+                    return
+
+                logger.info("[Playwright/stream] Captcha resolved! Saving refreshed cookies and continuing search...")
+                # Save refreshed cookies back to pool
+                try:
+                    await _extract_and_save_cookies(context, cookie_id=0, phone="", label="搜索验证自动刷新")
+                except Exception as e:
+                    logger.warning(f"[Playwright/stream] Failed to save refreshed cookies: {e}")
+
+                # After captcha, ensure we're on the search page
+                current_url = page.url
+                if "/search/" not in current_url:
+                    import urllib.parse
+                    encoded_kw = urllib.parse.quote(keyword)
+                    search_url = f"https://www.douyin.com/search/{encoded_kw}?type=general"
+                    logger.info(f"[Playwright/stream] Post-captcha: navigating to {search_url}")
+                    try:
+                        await page.goto(search_url, wait_until="domcontentloaded", timeout=timeout_ms)
+                        await page.wait_for_timeout(random.randint(3000, 5000))
+                    except Exception as nav_err:
+                        logger.error(f"[Playwright/stream] Post-captcha navigation failed: {nav_err}")
+                        await browser.close()
+                        yield {"error": True, "message": "验证通过但导航搜索页失败，请重试"}
+                        yield {"done": True, "total": 0}
+                        return
 
             if session_type == "error":
                 yield {"error": True, "message": "浏览器导航失败，请检查网络连接"}
@@ -658,135 +1169,134 @@ async def playwright_search_stream(
                 yield {"done": True, "total": 0}
                 return
 
-            logger.info(f"[Playwright/stream] Session established via {session_type}, starting search loop...")
+            logger.info(f"[Playwright/stream] Session established via {session_type}, starting search...")
 
-            offset = 0
-            dy_search_id = ""
-            dy_limit = 15
-            _MAX_RETRIES_FIRST_PAGE = 3
-            _search_page_tried = False
+            # ── Two strategies: intercepted responses OR XHR injection ──
 
-            for page_num in range(1, max_pages + 1):
-                logger.info(f"[Playwright/stream] Fetching page {page_num} (offset={offset}, search_id={dy_search_id[:20]}...)")
+            # First check if page navigation captured any search API responses
+            seen_ids = set()
+            all_intercepted_items = []
+            for resp_data in _intercepted_responses:
+                for item in _extract_items_from_api_data(resp_data):
+                    if item["aweme_id"] not in seen_ids:
+                        all_intercepted_items.append(item)
+                        seen_ids.add(item["aweme_id"])
+            _intercepted_responses.clear()
 
-                retries = _MAX_RETRIES_FIRST_PAGE if page_num == 1 else 1
-                data = None
-                page_items = []
-
-                for attempt in range(retries):
-                    data = await _browser_fetch_search(
-                        page, keyword, offset, sort_type,
-                        count=dy_limit, search_id=dy_search_id,
-                    )
-
-                    if not data or data.get("error"):
-                        err_detail = data.get("error", "unknown") if data else "no_data"
-                        logger.warning(f"[Playwright/stream] Page {page_num} attempt {attempt+1}: error ({err_detail})")
-                        if attempt < retries - 1:
-                            wait_s = (attempt + 1) * 3
-                            await page.wait_for_timeout(wait_s * 1000)
-                            continue
-                        if page_num == 1:
-                            yield {"error": True, "message": f"浏览器搜索请求失败（{err_detail}）"}
-                        data = None
-                        break
-
-                    status_code = data.get("status_code")
-                    if status_code != 0:
-                        logger.warning(f"[Playwright/stream] Page {page_num}: status_code={status_code}")
-                        data = None
-                        break
-
-                    dy_search_id = (data.get("extra") or {}).get("logid", "") or dy_search_id
-                    page_items = _extract_items_from_api_data(data)
-                    if page_items:
-                        break
-
-                    has_nil = "search_nil_info" in data
-                    raw_data = data.get("data", [])
-                    data_len = len(raw_data) if isinstance(raw_data, list) else "N/A"
-                    logger.info(
-                        f"[Playwright/stream] Page {page_num} attempt {attempt+1}: "
-                        f"0 items extracted (data_len={data_len}, search_nil={has_nil})"
-                    )
-
-                    if has_nil and attempt < retries - 1:
-                        if session_type == "homepage" and not _search_page_tried:
-                            _search_page_tried = True
-                            logger.info("[Playwright/stream] Homepage XHR blocked, trying search page...")
-                            search_url = f"https://www.douyin.com/search/{keyword}?type=general"
-                            try:
-                                await asyncio.wait_for(
-                                    page.goto(search_url, wait_until="domcontentloaded", timeout=timeout_ms),
-                                    timeout=30.0,
-                                )
-                            except (asyncio.TimeoutError, Exception) as nav_e:
-                                logger.warning(f"[Playwright/stream] Fallback navigation failed: {nav_e}")
-                                data = None
-                                break
-                            await page.wait_for_timeout(1500)
-
-                            if await _detect_captcha(page):
-                                logger.warning("[Playwright/stream] Captcha detected — cookie expired")
-                                await browser.close()
-                                yield {
-                                    "cookie_expired": True,
-                                    "message": "搜索触发验证码，Cookie 已失效，请刷新 Cookie",
-                                }
-                                yield {"done": True, "total": 0}
-                                return
-                            continue
-                        else:
-                            wait_s = (attempt + 1) * 4
-                            logger.info(f"[Playwright/stream] Anti-bot detected, refreshing in {wait_s}s...")
-                            try:
-                                await asyncio.wait_for(
-                                    page.reload(wait_until="domcontentloaded", timeout=timeout_ms),
-                                    timeout=30.0,
-                                )
-                            except (asyncio.TimeoutError, Exception):
-                                pass
-                            await page.wait_for_timeout(wait_s * 1000)
-                            continue
-                    break
-
-                if data is None or not page_items:
-                    # Only treat as cookie expired if we got an explicit auth error
-                    # Empty results could just mean no matches for this keyword
-                    if page_num == 1 and total_items == 0 and data and data.get("status_code") in (401, 403):
-                        logger.warning("[Playwright/stream] Auth error on first page — cookie expired")
-                        await browser.close()
-                        yield {
-                            "cookie_expired": True,
-                            "message": "搜索请求被拦截，Cookie 可能已失效，请刷新 Cookie 后重试",
-                        }
-                        yield {"done": True, "total": 0}
-                        return
-                    break
-
-                total_items += len(page_items)
-                api_has_more = bool(data.get("has_more", 0))
-
-                logger.info(
-                    f"[Playwright/stream] Page {page_num}: {len(page_items)} items "
-                    f"(total {total_items}), has_more={api_has_more}"
-                )
-
+            if all_intercepted_items:
+                # Strategy A: Use intercepted responses + scroll for pagination
+                total_items = len(all_intercepted_items)
+                logger.info(f"[Playwright/stream] Captured {total_items} items from page load")
                 yield {
-                    "page": page_num,
-                    "items": page_items,
+                    "page": 1,
+                    "items": all_intercepted_items,
                     "total_so_far": total_items,
-                    "has_more": api_has_more,
-                    "cursor": offset + dy_limit,
+                    "has_more": True,
                     "_source": "playwright",
                 }
 
-                if not api_has_more:
-                    break
+                for scroll_round in range(2, max_pages + 1):
+                    _intercepted_responses.clear()
+                    await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                    await page.wait_for_timeout(2500 + random.randint(500, 1500))
 
-                offset += dy_limit
-                await page.wait_for_timeout(random.randint(1500, 3000))
+                    new_items = []
+                    for resp_data in _intercepted_responses:
+                        for item in _extract_items_from_api_data(resp_data):
+                            if item["aweme_id"] not in seen_ids:
+                                new_items.append(item)
+                                seen_ids.add(item["aweme_id"])
 
+                    if not new_items:
+                        logger.info(f"[Playwright/stream] No more results after scroll {scroll_round}")
+                        break
+
+                    total_items += len(new_items)
+                    logger.info(f"[Playwright/stream] Scroll {scroll_round}: +{len(new_items)} (total {total_items})")
+                    yield {
+                        "page": scroll_round,
+                        "items": new_items,
+                        "total_so_far": total_items,
+                        "has_more": True,
+                        "_source": "playwright",
+                    }
+                    await page.wait_for_timeout(random.randint(1000, 2000))
+
+            else:
+                # Strategy B: XHR injection (requires proper session/tokens)
+                logger.info("[Playwright/stream] No intercepted results, using XHR injection...")
+                offset = 0
+                dy_search_id = ""
+                dy_limit = 15
+                _MAX_RETRIES = 3
+
+                for page_num in range(1, max_pages + 1):
+                    retries = _MAX_RETRIES if page_num == 1 else 1
+                    data = None
+                    page_items = []
+
+                    for attempt in range(retries):
+                        data = await _browser_fetch_search(
+                            page, keyword, offset, sort_type,
+                            count=dy_limit, search_id=dy_search_id,
+                            publish_time=publish_time,
+                        )
+
+                        if not data or data.get("error"):
+                            if attempt < retries - 1:
+                                await page.wait_for_timeout((attempt + 1) * 3000)
+                                continue
+                            break
+
+                        if data.get("status_code") != 0:
+                            break
+
+                        dy_search_id = (data.get("extra") or {}).get("logid", "") or dy_search_id
+                        page_items = _extract_items_from_api_data(data)
+                        if page_items:
+                            break
+
+                        # Empty results — might be anti-bot
+                        has_nil = "search_nil_info" in data
+                        if has_nil and attempt < retries - 1:
+                            logger.info(f"[Playwright/stream] search_nil on attempt {attempt+1}, retrying...")
+                            try:
+                                await page.reload(wait_until="domcontentloaded", timeout=timeout_ms)
+                            except Exception:
+                                pass
+                            await page.wait_for_timeout((attempt + 1) * 3000)
+
+                            # Check intercepted responses after reload
+                            for resp_data in _intercepted_responses:
+                                for item in _extract_items_from_api_data(resp_data):
+                                    if item["aweme_id"] not in seen_ids:
+                                        page_items.append(item)
+                                        seen_ids.add(item["aweme_id"])
+                            _intercepted_responses.clear()
+                            if page_items:
+                                break
+                            continue
+                        break
+
+                    if not page_items:
+                        break
+
+                    total_items += len(page_items)
+                    api_has_more = bool(data.get("has_more", 0)) if data else False
+                    logger.info(f"[Playwright/stream] Page {page_num}: {len(page_items)} items (total {total_items})")
+                    yield {
+                        "page": page_num,
+                        "items": page_items,
+                        "total_so_far": total_items,
+                        "has_more": api_has_more,
+                        "_source": "playwright",
+                    }
+                    if not api_has_more:
+                        break
+                    offset += dy_limit
+                    await page.wait_for_timeout(random.randint(1500, 3000))
+
+            page.remove_listener("response", _on_search_response)
             await browser.close()
             browser = None
 
@@ -907,10 +1417,10 @@ async def _scroll_and_intercept_search(
         current = page.url or ""
         if "/search/" not in current or keyword not in current:
             logger.info(f"[ScrollSearch] Navigating to {search_url}")
-            await page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+            await page.goto(search_url, wait_until="domcontentloaded", timeout=45000)
         else:
             logger.info("[ScrollSearch] Already on search page, reloading...")
-            await page.reload(wait_until="domcontentloaded", timeout=20000)
+            await page.reload(wait_until="domcontentloaded", timeout=45000)
 
         await page.wait_for_timeout(4000)
 
@@ -1104,11 +1614,17 @@ async def launch_captcha_verification(
                 except Exception as e:
                     logger.warning(f"[CaptchaVerify] Could not load pool entry #{cookie_id}: {e}")
 
-            browser, context, page = await _launch_browser_context(p, cookie_str, headless=False)
+            # In Docker containers, headed mode won't work (no display).
+            # Fall back to headless and log a warning.
+            import os
+            use_headless = os.path.exists("/.dockerenv") or os.environ.get("CONTAINER", "") == "true"
+            if use_headless:
+                logger.warning("[CaptchaVerify] Running inside Docker — using headless mode (no visible browser)")
+            browser, context, page = await _launch_browser_context(p, cookie_str, headless=use_headless)
 
             search_url = f"https://www.douyin.com/search/{keyword}?type=general"
             logger.info(f"[CaptchaVerify] Navigating to {search_url} in headed browser")
-            await page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+            await page.goto(search_url, wait_until="domcontentloaded", timeout=45000)
             await page.wait_for_timeout(4000)
 
             initial_state = await _detect_page_state(page)
@@ -1318,7 +1834,7 @@ async def _search_in_verified_browser(
         current_url = page.url or ""
         if "/search/" not in current_url:
             logger.info(f"[CaptchaVerify/Search] Navigating to search page: {search_url}")
-            await page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+            await page.goto(search_url, wait_until="domcontentloaded", timeout=45000)
             await page.wait_for_timeout(3000)
         else:
             logger.info("[CaptchaVerify/Search] Already on search page, proceeding with XHR search")

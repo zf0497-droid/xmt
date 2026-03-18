@@ -21,6 +21,9 @@ class SearchKeyword(Base):
     last_search_video_count = Column(Integer, default=0)
     last_search_author_count = Column(Integer, default=0)
 
+    # === Search time range filter ===
+    search_publish_days = Column(Integer, default=0)  # 0=不限,1,2,3,7,15,30,60,90,150
+
     # === Keyword source & tracking (Phase 6) ===
     keyword_source = Column(String(20), default="manual")  # manual / llm_generated / evolved
     keyword_category = Column(String(20), default="core")  # core / longtail / competitive

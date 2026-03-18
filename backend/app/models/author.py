@@ -19,6 +19,7 @@ class Author(Base):
     aweme_count = Column(Integer, default=0)
     total_favorited = Column(Integer, default=0)
     ip_location = Column(String(100), default="")
+    enterprise_verify_reason = Column(String(255), default="")
     tags = Column(String(500), default="")
     industry = Column(String(100), default="", index=True)
     group_name = Column(String(100), default="default")
@@ -39,6 +40,11 @@ class Author(Base):
     quality_score = Column(Float, nullable=True)
     quality_detail = Column(Text, nullable=True)
     quality_updated_at = Column(DateTime, nullable=True)
+
+    # Intention data cache
+    avg_intention_count = Column(Float, default=0.0)
+    intention_work_rate = Column(Float, default=0.0)
+    intention_cache_updated_at = Column(DateTime, nullable=True)
 
     # Search discovery tracking
     search_discovered = Column(Boolean, default=False, index=True)

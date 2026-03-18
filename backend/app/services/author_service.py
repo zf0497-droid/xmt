@@ -1,14 +1,15 @@
 """Author business logic."""
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, List, Tuple
 
-from sqlalchemy import select, func, delete, case
+from sqlalchemy import select, func, delete, case, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.author import Author
 from app.models.video import Video
+from app.models.author_group import author_groups
 from app.core.crawler import (
     extract_sec_uid,
     resolve_short_url,
@@ -119,6 +120,7 @@ async def add_author(
         group_name=group_name,
         check_interval_minutes=check_interval,
         is_monitoring=True,
+        force_create=True,  # User explicitly adding author
     )
     # 立即提交作者主记录，释放数据库锁，后续视频抓取在下一事务做
     await db.commit()
@@ -165,33 +167,83 @@ async def get_authors(
     group: Optional[str] = None,
     search: Optional[str] = None,
     monitoring_only: bool = False,
+    monitoring: Optional[bool] = None,
     sort_by: str = "created_at",
     sort_order: str = "desc",
+    follower_min: Optional[int] = None,
+    follower_max: Optional[int] = None,
+    location: Optional[str] = None,
+    created_days: Optional[int] = None,
 ) -> Tuple[List[Author], int]:
     """Get paginated list of authors."""
     query = select(Author)
     count_query = select(func.count(Author.id))
 
+    # 起号时间子查询（最早视频发布时间）
+    first_publish_subq = (
+        select(func.min(Video.publish_time))
+        .where(Video.author_id == Author.id, Video.publish_time.isnot(None))
+        .correlate(Author)
+        .scalar_subquery()
+    )
+
+    # 构建筛选条件
+    conditions = []
     if group and group != "all":
-        query = query.where(Author.group_name == group)
-        count_query = count_query.where(Author.group_name == group)
+        # 分组走 author_groups 关联表
+        conditions.append(
+            Author.id.in_(
+                select(author_groups.c.author_id).where(author_groups.c.group_name == group)
+            )
+        )
     if search:
-        query = query.where(Author.nickname.ilike(f"%{search}%"))
-        count_query = count_query.where(Author.nickname.ilike(f"%{search}%"))
-    if monitoring_only:
-        query = query.where(Author.is_monitoring == True)
-        count_query = count_query.where(Author.is_monitoring == True)
+        conditions.append(or_(
+            Author.nickname.ilike(f"%{search}%"),
+            Author.unique_id.ilike(f"%{search}%"),
+        ))
+    if monitoring is not None:
+        conditions.append(Author.is_monitoring == monitoring)
+    elif monitoring_only:
+        conditions.append(Author.is_monitoring == True)
+    if follower_min is not None:
+        conditions.append(Author.follower_count >= follower_min)
+    if follower_max is not None:
+        conditions.append(Author.follower_count <= follower_max)
+    if location:
+        conditions.append(Author.ip_location.ilike(f"%{location}%"))
+    if created_days is not None:
+        # 起号时间筛选 = 最早视频发布时间在N天内
+        cutoff = datetime.utcnow() - timedelta(days=created_days)
+        conditions.append(first_publish_subq >= cutoff)
+
+    for cond in conditions:
+        query = query.where(cond)
+        count_query = count_query.where(cond)
 
     total = (await db.execute(count_query)).scalar() or 0
 
-    # Sorting - handle calculated fields
-    if sort_by == "like_follower_ratio":
-        sort_expr = case((Author.follower_count > 0, Author.total_favorited * 100.0 / Author.follower_count), else_=0)
-    elif sort_by in ["avg_engagement_rate", "avg_intent_count", "intent_work_rate", "publish_frequency", "account_age"]:
-        # These require subqueries with video data - use simple sort for now
-        sort_expr = getattr(Author, "follower_count", Author.created_at)
+    # Sorting - handle calculated and computed fields
+    if sort_by in ("like_ratio", "like_follower_ratio"):
+        sort_expr = case((Author.follower_count > 0, Author.total_favorited * 1.0 / Author.follower_count), else_=0)
+    elif sort_by == "created_at":
+        # 起号时间 = 最早视频发布时间
+        first_pub = (
+            select(func.min(Video.publish_time))
+            .where(Video.author_id == Author.id, Video.publish_time.isnot(None))
+            .correlate(Author)
+            .scalar_subquery()
+        )
+        sort_expr = first_pub
+    elif sort_by == "publish_freq":
+        # 无法直接SQL算最近3条间隔，退化为 aweme_count 排序
+        sort_expr = Author.aweme_count
+    elif sort_by == "yesterday_growth":
+        # 昨日增粉是运行时计算的，退化为 follower_count
+        sort_expr = Author.follower_count
+    elif hasattr(Author, sort_by):
+        sort_expr = getattr(Author, sort_by)
     else:
-        sort_expr = getattr(Author, sort_by, Author.created_at)
+        sort_expr = Author.created_at
 
     if sort_order == "asc":
         query = query.order_by(sort_expr.asc())
@@ -256,24 +308,56 @@ async def update_author(db: AsyncSession, author_id: int, **kwargs) -> Optional[
 
 
 async def delete_author(db: AsyncSession, author_id: int) -> dict:
-    """Delete an author and all their videos (cascade delete)."""
+    """Delete an author and all their videos (cascade delete).
+
+    Also cancels all pending ARQ tasks for this author to prevent re-creation.
+    """
     from sqlalchemy import select, delete as sql_delete
     from app.models.discovered_author import DiscoveredAuthor
+    import logging
+
+    logger = logging.getLogger(__name__)
 
     author = await get_author(db, author_id)
     if not author:
         return {"success": False, "message": "博主不存在"}
 
-    # Delete all videos first
+    sec_uid = author.sec_uid
+    nickname = author.nickname
+
+    # Step 1: Stop monitoring first (prevent new tasks from being queued)
+    author.is_monitoring = False
+    await db.commit()
+    logger.info(f"[DeleteAuthor] Stopped monitoring for {nickname} ({sec_uid})")
+
+    # Step 2: Cancel all pending tasks for this author
+    try:
+        from app.models.sync_task import SyncTask
+        from sqlalchemy import update
+        result = await db.execute(
+            update(SyncTask)
+            .where(SyncTask.target_id == author.id, SyncTask.status == "pending")
+            .values(status="failed", error_msg="博主已删除")
+        )
+        await db.commit()
+        if result.rowcount > 0:
+            logger.info(f"[DeleteAuthor] Cancelled {result.rowcount} pending tasks for {nickname}")
+    except Exception as e:
+        logger.warning(f"[DeleteAuthor] Failed to cancel tasks: {e}")
+        # Continue with deletion even if task cancellation fails
+
+    # Step 3: Delete all videos first
     video_result = await db.execute(sql_delete(Video).where(Video.author_id == author_id))
     deleted_videos = video_result.rowcount
 
-    # Delete from discovered_authors
+    # Step 4: Delete from discovered_authors
     await db.execute(sql_delete(DiscoveredAuthor).where(DiscoveredAuthor.sec_uid == author.sec_uid))
 
-    # Delete author
+    # Step 5: Delete author
     await db.delete(author)
     await db.commit()
+
+    logger.info(f"[DeleteAuthor] Successfully deleted {nickname} and {deleted_videos} videos")
 
     return {
         "success": True,

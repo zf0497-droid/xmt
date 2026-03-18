@@ -105,14 +105,28 @@ async def _save_comment(db: AsyncSession, video_id: int, aweme_id: str, data: di
         db.add(comment)
 
 
-async def fetch_and_store_comments(db: AsyncSession, video: Video, force: bool = False):
-    """Fetch and store comments for a single video."""
+async def fetch_and_store_comments(db: AsyncSession, video: Video, force: bool = False, full_fetch: bool = False):
+    """Fetch and store comments for a single video.
+
+    Args:
+        full_fetch: If True, fetch all pages without limit (for manual triggers).
+    """
     try:
-        comments_data = await fetch_video_comments(video.aweme_id, max_pages=5)
+        comments_data = await fetch_video_comments(video.aweme_id, max_pages=5, full_fetch=full_fetch)
 
         if not comments_data:
-            video.comments_fetched_at = datetime.utcnow()
-            return
+            # 区分"视频确实没有评论"和"被反爬返回空"
+            if video.comment_count and video.comment_count > 0:
+                # 有评论数但获取为空 → 可能被反爬，不标记成功，下次重试
+                logger.warning(
+                    f"Video {video.aweme_id} has {video.comment_count} comments "
+                    f"but fetched 0 — possible anti-crawl, will retry"
+                )
+                return
+            else:
+                # 视频真的没评论
+                video.comments_fetched_at = datetime.utcnow()
+                return
 
         for comment_data in comments_data:
             await _save_comment(db, video.id, video.aweme_id, comment_data)

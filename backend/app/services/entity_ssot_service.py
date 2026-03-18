@@ -58,6 +58,7 @@ async def upsert_author_ssot(
     aweme_count: int = 0,
     total_favorited: int = 0,
     ip_location: str = "",
+    enterprise_verify_reason: str = "",
     group_name: str = "",
     tags: Optional[str] = None,
     is_monitoring: Optional[bool] = None,
@@ -72,11 +73,20 @@ async def upsert_author_ssot(
     quality_score: Optional[float] = None,
     quality_detail: Optional[str] = None,
     quality_updated_at: Optional[datetime] = None,
+    force_create: bool = False,
 ) -> Author:
     result = await db.execute(select(Author).where(Author.sec_uid == sec_uid))
     author = result.scalar_one_or_none()
 
     if not author:
+        # Safety check: Don't re-create if explicitly adding (force_create=True)
+        # This prevents monitoring tasks from resurrecting deleted authors
+        if not force_create and is_monitoring is None:
+            import logging
+            logging.getLogger(__name__).warning(
+                f"[SSOT] Skipping author creation for {sec_uid} - author doesn't exist and force_create=False"
+            )
+            return None
         author = Author(
             sec_uid=sec_uid,
             nickname=(nickname or "").strip() or "未知博主",
@@ -88,6 +98,7 @@ async def upsert_author_ssot(
             aweme_count=max(0, int(aweme_count or 0)),
             total_favorited=max(0, int(total_favorited or 0)),
             ip_location=ip_location or "",
+            enterprise_verify_reason=enterprise_verify_reason or "",
             group_name=group_name or "default",
             tags=tags or "",
             is_monitoring=bool(is_monitoring) if is_monitoring is not None else False,
@@ -113,6 +124,8 @@ async def upsert_author_ssot(
     author.avatar_url = _pick_non_empty(author.avatar_url, avatar_url)
     author.signature = _pick_non_empty(author.signature, signature)
     author.unique_id = _pick_non_empty(author.unique_id, unique_id)
+    author.ip_location = _pick_non_empty(author.ip_location, ip_location)
+    author.enterprise_verify_reason = _pick_non_empty(author.enterprise_verify_reason, enterprise_verify_reason)
     author.follower_count = _pick_max(author.follower_count, follower_count)
     author.following_count = _pick_max(author.following_count, following_count)
     author.aweme_count = _pick_max(author.aweme_count, aweme_count)

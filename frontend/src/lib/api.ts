@@ -82,6 +82,8 @@ export const authorsApi = {
   clearAll: () => request<any>("/authors/clear-all", { method: "DELETE", timeout: 60_000 }),
   getSearchAppearances: (secUid: string) =>
     request<any>(`/discovery/discovered-authors/${secUid}`),
+  compare: (authorIds: number[]) =>
+    request<any>("/authors/compare", { method: "POST", body: JSON.stringify(authorIds) }),
 }
 
 // Videos
@@ -225,10 +227,23 @@ export const settingsApi = {
     request<any>("/settings/cookie-pool/reset", { method: "POST" }),
   updateCookie: (cookie: string) =>
     request<any>("/settings/cookie", { method: "POST", body: JSON.stringify({ cookie }) }),
-  monitorStatus: () => request<any>("/monitor/status"),
-  startMonitor: () => request<any>("/monitor/start", { method: "POST" }),
-  stopMonitor: () => request<any>("/monitor/stop", { method: "POST" }),
-  testLlm: (slot?: string) => request<any>(slot ? `/settings/test-llm?slot=${slot}` : "/settings/test-llm", { method: "POST" }),
+  guestCookieStatus: () => request<any>("/settings/guest-cookie-status"),
+  guestCookieRefresh: () => request<any>("/settings/guest-cookie-refresh", { method: "POST" }),
+  getAutoPipeline: () => request<any>("/settings/auto-pipeline"),
+  updateAutoPipeline: (data: { auto_enabled?: boolean; auto_interval_minutes?: number; auto_stages?: number[]; auto_author_filter?: string }) =>
+    request<any>("/settings/auto-pipeline", { method: "PUT", body: JSON.stringify(data) }),
+  testProxy: () => request<any>("/settings/test-proxy", { method: "POST" }),
+  // LLM Providers CRUD
+  listLlmProviders: () => request<any>("/settings/llm-providers"),
+  createLlmProvider: (data: { name: string; protocol: string; api_key: string; base_url?: string; model: string; service_type?: string }) =>
+    request<any>("/settings/llm-providers", { method: "POST", body: JSON.stringify(data) }),
+  updateLlmProvider: (id: string, data: { name?: string; protocol?: string; api_key?: string; base_url?: string; model?: string; service_type?: string; new_id?: string }) =>
+    request<any>(`/settings/llm-providers/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(data) }),
+  deleteLlmProvider: (id: string) =>
+    request<any>(`/settings/llm-providers/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  testLlm: (providerId?: string) => request<any>(providerId ? `/settings/test-llm?provider_id=${encodeURIComponent(providerId)}` : "/settings/test-llm", { method: "POST" }),
+  testLlmAdhoc: (data: { protocol: string; api_key: string; base_url?: string; model: string; service_type?: string }) =>
+    request<any>("/settings/test-llm-adhoc", { method: "POST", body: JSON.stringify(data) }),
   testMinimax: () => request<any>("/settings/test-minimax", { method: "POST" }),
   testLocalTts: (engine: string) => request<any>(`/settings/test-local-tts?engine=${encodeURIComponent(engine)}`, { method: "POST", timeout: 60_000 }),
   localTtsStatus: () => request<any>("/settings/local-tts/status"),
@@ -488,9 +503,9 @@ export const discoveryApi = {
 
   // Keyword management
   listKeywords: () => request<any>("/discovery/keywords"),
-  addKeyword: (data: { keyword: string; search_type?: string; is_active?: boolean; schedule_minutes?: number }) =>
+  addKeyword: (data: { keyword: string; search_type?: string; is_active?: boolean; schedule_minutes?: number; search_publish_days?: number }) =>
     request<any>("/discovery/keywords", { method: "POST", body: JSON.stringify(data) }),
-  updateKeyword: (id: number, data: { keyword: string; search_type?: string; is_active?: boolean; schedule_minutes?: number }) =>
+  updateKeyword: (id: number, data: { keyword: string; search_type?: string; is_active?: boolean; schedule_minutes?: number; search_publish_days?: number }) =>
     request<any>(`/discovery/keywords/${id}`, { method: "PUT", body: JSON.stringify(data) }),
   deleteKeyword: (id: number) =>
     request<any>(`/discovery/keywords/${id}`, { method: "DELETE" }),
@@ -697,6 +712,77 @@ export const creationApi = {
     request<any>(`/creation/records/${id}`, { method: "DELETE" }),
   getVersions: (id: number) => request<any>(`/creation/records/${id}/versions`),
   clearAllRecords: () => request<any>("/creation/records/clear-all", { method: "DELETE" }),
+
+  // ── Prompt Modules ──
+  listModules: () => request<any>("/creation/modules"),
+  createModule: (data: { name: string; slug: string; category?: string; description?: string; prompt_text: string; sort_order?: number }) =>
+    request<any>("/creation/modules", { method: "POST", body: JSON.stringify(data) }),
+  updateModule: (id: number, data: { name?: string; description?: string; prompt_text?: string; category?: string; is_active?: boolean; sort_order?: number }) =>
+    request<any>(`/creation/modules/${id}`, { method: "PUT", body: JSON.stringify(data) }),
+  deleteModule: (id: number) =>
+    request<any>(`/creation/modules/${id}`, { method: "DELETE" }),
+  seedModules: () =>
+    request<any>("/creation/modules/seed", { method: "POST" }),
+  reorderModules: (ids: number[]) =>
+    request<any>("/creation/modules/reorder", { method: "POST", body: JSON.stringify({ ids }) }),
+
+  // ── Generation (SSE) ──
+  // These return fetch Response for SSE streaming - consumed manually
+  generateStream: (body: {
+    module_ids: number[]
+    model_slot?: string
+    version_count?: number
+    topic?: string
+    custom_instruction?: string
+  }) =>
+    fetch("/api/creation/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  recreateStream: (body: {
+    module_ids: number[]
+    model_slot?: string
+    version_count?: number
+    source_text: string
+    source_url?: string
+    source_platform?: string
+    custom_instruction?: string
+  }) =>
+    fetch("/api/creation/recreate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  // ── Extract (SSE) ──
+  extractStream: (url: string) =>
+    fetch("/api/creation/extract", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url }),
+    }),
+  extractFileStream: (file: File) => {
+    const formData = new FormData()
+    formData.append("file", file)
+    return fetch("/api/creation/extract-file", {
+      method: "POST",
+      body: formData,
+    })
+  },
+
+  // ── Token counting ──
+  countTokens: (data: { texts: string[] }) =>
+    request<any>("/creation/count-tokens", { method: "POST", body: JSON.stringify(data) }),
+
+  // ── Models ──
+  getModels: () => request<any>("/creation/models"),
+
+  // ── Tasks / History ──
+  listTasks: () => request<any>("/creation/tasks"),
+  getTask: (id: number) => request<any>(`/creation/tasks/${id}`),
+  deleteTask: (id: number) =>
+    request<any>(`/creation/tasks/${id}`, { method: "DELETE" }),
 }
 
 // ── Media Production API (Phase 3) ──
@@ -1120,7 +1206,10 @@ export const authorDiscoveryConfigApi = {
 export const systemApi = {
   status: () => request<{
     tasks: Array<{ type: string; detail: string; elapsed_seconds: number }>
-    scheduler: { is_running: boolean; jobs: number }
     throttle: { remaining: number; cooldown: number; is_busy: boolean; current_keyword: string; consecutive_ok: number }
+    database: { status: string; message: string }
+    queue: { status: string; pending: number; running: number }
+    backfill: { running: boolean; done: number; total: number; current: string }
+    auto_pipeline: { enabled: boolean; interval_minutes: number; active_pipeline: any }
   }>("/system/status", { timeout: 5000, retries: 0 }),
 }

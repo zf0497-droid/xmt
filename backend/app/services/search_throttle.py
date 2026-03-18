@@ -1,11 +1,12 @@
 """Global search throttle — shared by manual search (API) and scheduled keyword search.
 
 Design goals:
-  1. Pool of 3 Playwright instances for concurrent searches
+  1. Pool of configurable Playwright instances for concurrent searches
   2. Round-robin allocation with independent rate limiting per instance
   3. Manual search gets priority (timeout=0 → instant reject)
   4. Scheduled search waits up to `timeout` seconds for an instance
   5. Adaptive cooldown: shrinks on consecutive success, grows on failure/captcha
+  6. All parameters read from config (frontend-configurable)
 """
 
 from __future__ import annotations
@@ -14,15 +15,18 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
+from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-_BASE_COOLDOWN = 5.0
-_MIN_COOLDOWN = 3.0
-_MAX_COOLDOWN = 20.0
 _SHRINK_FACTOR = 0.8
 _SHRINK_AFTER_N_OK = 1
-_POOL_SIZE = 3
+
+
+def _get_config():
+    """从配置读取搜索冷却参数。"""
+    from app.config import settings
+    return settings.search_cooldown_base, settings.search_cooldown_min, settings.search_cooldown_max, settings.search_pool_size
 
 
 @dataclass
@@ -30,7 +34,7 @@ class _InstanceState:
     """State for a single Playwright instance."""
     lock: asyncio.Lock
     last_finish: float = 0.0
-    cooldown: float = _BASE_COOLDOWN
+    cooldown: float = 5.0
     consecutive_ok: int = 0
     current_keyword: str = ""
 
@@ -39,12 +43,14 @@ class _SearchThrottle:
     def __init__(self):
         self._instances: list[_InstanceState] = []
         self._next_instance: int = 0
-        self._pool_lock: asyncio.Lock | None = None
+        self._pool_lock: Optional[asyncio.Lock] = None
 
     def _ensure_pool(self):
-        if not self._instances:
+        _, _, _, pool_size = _get_config()
+        if not self._instances or len(self._instances) != pool_size:
+            base_cd, _, _, _ = _get_config()
             self._instances = [
-                _InstanceState(lock=asyncio.Lock()) for _ in range(_POOL_SIZE)
+                _InstanceState(lock=asyncio.Lock(), cooldown=base_cd) for _ in range(pool_size)
             ]
             self._pool_lock = asyncio.Lock()
 
@@ -73,7 +79,7 @@ class _SearchThrottle:
         keywords = [inst.current_keyword for inst in self._instances if inst.current_keyword]
         return ", ".join(keywords) if keywords else ""
 
-    async def acquire(self, *, manual: bool = False, timeout: float | None = None) -> int | None:
+    async def acquire(self, *, manual: bool = False, timeout: Optional[float] = None) -> Optional[int]:
         """Try to acquire a search slot from the pool.
 
         Args:
@@ -83,11 +89,12 @@ class _SearchThrottle:
         Returns instance index if acquired, None if timed out / rejected.
         """
         self._ensure_pool()
+        _, _, _, pool_size = _get_config()
 
         async with self._pool_lock:
             start_idx = self._next_instance
-            for offset in range(_POOL_SIZE):
-                idx = (start_idx + offset) % _POOL_SIZE
+            for offset in range(pool_size):
+                idx = (start_idx + offset) % pool_size
                 instance = self._instances[idx]
                 remaining = self._get_instance_remaining(instance)
 
@@ -105,7 +112,7 @@ class _SearchThrottle:
                         continue
                     try:
                         await asyncio.wait_for(instance.lock.acquire(), timeout=0.05)
-                        self._next_instance = (idx + 1) % _POOL_SIZE
+                        self._next_instance = (idx + 1) % pool_size
                         return idx
                     except (asyncio.TimeoutError, Exception):
                         continue
@@ -115,7 +122,7 @@ class _SearchThrottle:
                         await asyncio.wait_for(instance.lock.acquire(), timeout=timeout)
                     else:
                         await instance.lock.acquire()
-                    self._next_instance = (idx + 1) % _POOL_SIZE
+                    self._next_instance = (idx + 1) % pool_size
                     return idx
                 except asyncio.TimeoutError:
                     continue
@@ -133,11 +140,13 @@ class _SearchThrottle:
         instance.current_keyword = ""
         instance.last_finish = time.time()
 
+        _, min_cd, max_cd, _ = _get_config()
+
         if success:
             instance.consecutive_ok += 1
             if instance.consecutive_ok >= _SHRINK_AFTER_N_OK:
                 old = instance.cooldown
-                instance.cooldown = max(_MIN_COOLDOWN, instance.cooldown * _SHRINK_FACTOR)
+                instance.cooldown = max(min_cd, instance.cooldown * _SHRINK_FACTOR)
                 if instance.cooldown < old:
                     logger.info(
                         f"[Throttle] Instance {instance_idx}: cooldown shrunk: {old:.0f}s → {instance.cooldown:.0f}s "
@@ -146,7 +155,7 @@ class _SearchThrottle:
         else:
             instance.consecutive_ok = 0
             old = instance.cooldown
-            instance.cooldown = min(_MAX_COOLDOWN, instance.cooldown * 1.2)
+            instance.cooldown = min(max_cd, instance.cooldown * 1.2)
             logger.warning(
                 f"[Throttle] Instance {instance_idx}: cooldown grew: {old:.0f}s → {instance.cooldown:.0f}s (failure)"
             )
@@ -158,20 +167,22 @@ class _SearchThrottle:
 
     def force_reset(self):
         """Force-release all stuck locks by recreating instances."""
+        base_cd, _, _, pool_size = _get_config()
         self._instances = [
-            _InstanceState(lock=asyncio.Lock()) for _ in range(_POOL_SIZE)
+            _InstanceState(lock=asyncio.Lock(), cooldown=base_cd) for _ in range(pool_size)
         ]
         self._next_instance = 0
         logger.warning("[Throttle] Force reset all instances")
 
     def status(self) -> dict:
         self._ensure_pool()
+        _, _, _, pool_size = _get_config()
         return {
             "remaining": round(self.remaining, 1),
             "cooldown": round(self.cooldown, 1),
             "is_busy": self.is_busy,
             "current_keyword": self.current_keyword,
-            "pool_size": _POOL_SIZE,
+            "pool_size": pool_size,
             "instances": [
                 {
                     "locked": inst.lock.locked(),

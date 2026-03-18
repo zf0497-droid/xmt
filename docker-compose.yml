@@ -1,6 +1,23 @@
 version: "3.8"
 
 services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: douyin_monitor
+      POSTGRES_USER: monitor
+      POSTGRES_PASSWORD: monitor123
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U monitor -d douyin_monitor"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   backend:
     build:
       context: ./backend
@@ -9,11 +26,17 @@ services:
     ports:
       - "8000:8000"
     volumes:
+      - ./backend:/app
       - ./data/db:/app/data/db
       - ./data/downloads:/app/data/downloads
       - whisper-cache:/root/.cache/whisper
     env_file:
       - .env
+    environment:
+      DATABASE_URL: "postgresql+asyncpg://monitor:monitor123@postgres:5432/douyin_monitor"
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
@@ -34,3 +57,4 @@ services:
 
 volumes:
   whisper-cache:
+  pg_data:

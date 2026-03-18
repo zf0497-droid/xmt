@@ -42,9 +42,17 @@ class AuthorResponse(BaseModel):
     quality_score: Optional[float] = None
     quality_detail: Optional[str] = ""
     quality_updated_at: Optional[datetime] = None
+    # Intention cache
+    avg_intention_count: float = 0.0
+    intention_work_rate: float = 0.0
     # Computed fields
     viral_video_count: int = 0
     total_video_count: int = 0
+    yesterday_growth: int = 0
+    growth_trend: float = 0.0
+    groups: list[str] = []
+    publish_frequency: Optional[float] = None   # 月更条数（基于最近3条视频间隔）
+    first_publish_at: Optional[datetime] = None  # 最早视频发布时间（起号时间）
 
     @field_validator('quality_detail', mode='before')
     @classmethod

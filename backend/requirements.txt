@@ -1,8 +1,8 @@
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
 sqlalchemy==2.0.36
-aiosqlite
-httpx
+asyncpg>=0.29.0
+httpx[socks]
 apscheduler==3.10.4
 pydantic
 pydantic-settings
@@ -14,5 +14,5 @@ greenlet>=3.0.0
 edge-tts  # Microsoft Edge TTS (free, high-quality Chinese voices)
 playwright  # Headless browser for anti-bot bypass (search fallback)
 f2  # Douyin a_bogus/msToken signing
-arq>=0.26.0  # Async Redis Queue - cross-platform task queue (Windows/macOS/Linux)
-redis>=5.0.0  # Redis client
+yt-dlp  # 视频音频下载（文案提取）
+tiktoken  # Token计数

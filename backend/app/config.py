@@ -3,11 +3,12 @@
 import os
 import json
 import logging
+import uuid
+from typing import Optional
 from pydantic_settings import BaseSettings
 
 logger = logging.getLogger(__name__)
 
-COOKIE_FILE = os.path.join(os.path.dirname(__file__), "..", "data", "db", "cookie.json")
 SETTINGS_FILE = os.path.join(os.path.dirname(__file__), "..", "data", "db", "settings.json")
 
 
@@ -17,53 +18,68 @@ class Settings(BaseSettings):
     app_port: int = 8000
     debug: bool = False
 
-    # Database
-    database_url: str = "sqlite+aiosqlite:///./data/db/monitor.db"
+    # Database (PostgreSQL)
+    database_url: str = "postgresql+asyncpg://monitor:monitor123@localhost:5432/douyin_monitor"
 
-    # Redis
-    REDIS_HOST: str = "localhost"
-    REDIS_PORT: int = 6379
-    REDIS_DB: int = 0
-    REDIS_URL: str = "redis://localhost:6379/0"
+    # Legacy monitoring fields (kept for settings.json backward compat, not actively used)
+    default_check_interval: int = 60
 
-    # Douyin
-    douyin_cookie: str = ""
+    # Refresh settings (new)
+    refresh_comment_cache_hours: int = 24     # comment cache duration
+    refresh_video_limit_per_author: int = 10  # max videos to fetch per author
 
-    # Monitoring — adaptive frequency (lifecycle-based)
-    default_check_interval: int = 60  # minutes (legacy fallback)
-    monitor_new_video_hours: int = 72         # videos younger than this are "new"
-    monitor_growth_hours: int = 168           # videos between new_video_hours and this are "growth"
-    monitor_new_interval_minutes: int = 30    # check interval during new-video phase
-    monitor_growth_interval_minutes: int = 240  # check interval during growth phase (4h)
-    monitor_stable_interval_minutes: int = 1440  # check interval during stable phase (24h)
-    monitor_sniff_interval_minutes: int = 30     # lightweight new-video sniff interval
+    # Backfill settings (new)
+    backfill_enabled: bool = True             # enable intention data backfill
+    backfill_batch_size: int = 100            # authors to process per batch
+    backfill_hour: int = 2                    # hour to run backfill (0-23)
 
-    # ASR (DashScope Fun-ASR)
+    # ASR (DashScope Fun-ASR) — legacy fields kept for backward compat
     asr_api_key: str = ""
     asr_model: str = "fun-asr-realtime"
+    asr_base_url: str = ""  # 留空使用 DashScope 默认地址
 
     # Download
     download_dir: str = "./data/downloads"
 
-    # LLM — Default (legacy single-model config, also serves as fallback)
+    # LLM — Dynamic providers list (stored in settings.json as llm_providers)
+    # Each provider: {id, name, protocol, api_key, base_url, model, service_type}
+    # protocol: "openai" (OpenAI-compatible) or "anthropic" (native Anthropic HTTP)
+    # service_type: "llm" / "asr" / "video" / "image" (default: "llm")
+    # Backward compat: old llm_api_key/llm_base_url/llm_model kept for migration only
     llm_api_key: str = ""
     llm_base_url: str = "https://openrouter.ai/api/v1"
     llm_model: str = "anthropic/claude-sonnet-4"
 
-    # LLM — Fast slot (batch scoring, classification, comment intent analysis)
-    llm_fast_api_key: str = ""
-    llm_fast_base_url: str = ""
-    llm_fast_model: str = ""
+    # Request delay (seconds) — 每次请求之间的随机延迟范围
+    request_delay_min: float = 8.0   # 最小间隔（秒）
+    request_delay_max: float = 10.0  # 最大间隔（秒）
+    request_backoff_multiplier: float = 2.0  # 指数退避倍数
+    request_backoff_max: float = 120.0       # 退避上限（秒）
+    request_batch_limit: int = 100           # 单批次最大请求数
+    request_batch_interval_hours: float = 12.0  # 批次间隔（小时）
 
-    # LLM — Standard slot (deep analysis, content evaluation)
-    llm_standard_api_key: str = ""
-    llm_standard_base_url: str = ""
-    llm_standard_model: str = ""
+    # 爬虫并发控制
+    crawler_max_concurrent: int = 5          # 爬虫最大并发数
+    search_max_pages: int = 15               # 搜索最大页数
+    search_max_retries: int = 3              # 搜索最大重试次数
+    search_retry_delay: float = 2.0          # 搜索重试延迟（秒）
+    search_cooldown_base: float = 5.0        # 搜索冷却基准（秒）
+    search_cooldown_min: float = 3.0         # 搜索冷却最小（秒）
+    search_cooldown_max: float = 20.0        # 搜索冷却最大（秒）
+    search_pool_size: int = 3                # 搜索并发池大小
+    search_auto_refresh: bool = False        # 搜索后自动刷新博主数据（默认关闭）
 
-    # LLM — Advanced slot (strategy analysis, creation, keyword generation)
-    llm_advanced_api_key: str = ""
-    llm_advanced_base_url: str = ""
-    llm_advanced_model: str = ""
+    # 回填控制
+    backfill_sync_batch_size: int = 20       # 回填每批任务数
+    backfill_sync_batch_delay: float = 3.0   # 回填批次间延迟（秒）
+
+    # Proxy
+    proxy_url: str = ""  # 单个代理（向后兼容）
+    proxy_list: list = []  # 代理列表（优先使用）
+    proxy_enabled: bool = False
+
+    # Cookie策略
+    cookie_strategy: str = "user_only"  # 只使用用户Cookie池
 
     # Webhook
     webhook_url: str = ""
@@ -137,92 +153,123 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
-# On startup, load cookie from file if available
-_runtime_cookie: str = ""
-
-
-def _load_cookie_from_file() -> str:
-    """Load cookie from persistent file storage."""
-    try:
-        abs_path = os.path.abspath(COOKIE_FILE)
-        if os.path.exists(abs_path):
-            with open(abs_path, "r") as f:
-                data = json.load(f)
-                return data.get("cookie", "")
-    except Exception as e:
-        logger.warning(f"Failed to load cookie from file: {e}")
-    return ""
-
-
-def _save_cookie_to_file(cookie: str) -> None:
-    """Save cookie to persistent file storage."""
-    try:
-        abs_path = os.path.abspath(COOKIE_FILE)
-        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-        with open(abs_path, "w") as f:
-            json.dump({"cookie": cookie}, f)
-    except Exception as e:
-        logger.warning(f"Failed to save cookie to file: {e}")
-
 
 def get_cookie() -> str:
-    """Get the current Douyin cookie.
+    """获取Cookie（已废弃，强制使用Cookie池）。
 
-    Priority: runtime > file > .env
+    ⚠️ 此函数已废弃！所有Cookie获取必须通过Cookie池。
+    为了向后兼容保留此函数，但会从Cookie池获取并自动轮换。
+
+    新代码请使用：
+        from app.services.cookie_rotation_service import cookie_manager
+        cookie = await cookie_manager.get_cookie()
     """
-    global _runtime_cookie
-    if _runtime_cookie:
-        return _runtime_cookie
-    file_cookie = _load_cookie_from_file()
-    if file_cookie:
-        _runtime_cookie = file_cookie
-        return file_cookie
-    return settings.douyin_cookie
+    import asyncio
+    from app.services.cookie_rotation_service import cookie_manager
+
+    # 同步包装异步调用
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            # 如果在异步上下文中，创建新任务
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor() as pool:
+                future = pool.submit(asyncio.run, cookie_manager.get_cookie())
+                return future.result(timeout=5) or ""
+        else:
+            return asyncio.run(cookie_manager.get_cookie()) or ""
+    except Exception as e:
+        logger.warning(f"Cookie池获取失败: {e}，返回空Cookie")
+        return ""
 
 
 def set_cookie(cookie: str) -> None:
-    """Update the Douyin cookie (persisted to file)."""
-    global _runtime_cookie
-    _runtime_cookie = cookie
-    _save_cookie_to_file(cookie)
-    logger.info(f"Cookie updated and saved ({len(cookie)} chars)")
+    """Update cookie (deprecated - use Cookie pool instead)."""
+    logger.warning("set_cookie() is deprecated. Please add cookies via Cookie pool API.")
+
+
+
+def get_proxy_url() -> Optional[str]:
+    """获取代理地址（已改为使用代理池轮换）。
+
+    新代码请使用：
+        from app.services.proxy_rotation_service import proxy_manager
+        proxy = proxy_manager.get_proxy()
+    """
+    from app.services.proxy_rotation_service import proxy_manager
+    return proxy_manager.get_proxy()
 
 
 # ── Persistent settings (JSON file, same pattern as cookie) ──
 
 def load_persisted_settings() -> None:
     """Load persisted settings from file on startup."""
+    global _llm_providers
     try:
         abs_path = os.path.abspath(SETTINGS_FILE)
         if os.path.exists(abs_path):
             with open(abs_path, "r") as f:
                 data = json.load(f)
-            if "default_check_interval" in data:
-                settings.default_check_interval = data["default_check_interval"]
-            for _mkey in (
-                "monitor_new_video_hours", "monitor_growth_hours",
-                "monitor_new_interval_minutes", "monitor_growth_interval_minutes",
-                "monitor_stable_interval_minutes", "monitor_sniff_interval_minutes",
-            ):
-                if _mkey in data:
-                    setattr(settings, _mkey, data[_mkey])
             if "asr_api_key" in data:
                 settings.asr_api_key = data["asr_api_key"]
             if "asr_model" in data:
                 settings.asr_model = data["asr_model"]
-            # Legacy migration: ignore old whisper_model
+            if "asr_base_url" in data:
+                settings.asr_base_url = data["asr_base_url"]
+            # LLM providers (new dynamic list)
+            if "llm_providers" in data and isinstance(data["llm_providers"], list):
+                _llm_providers = data["llm_providers"]
+                # Ensure all providers have service_type field
+                for p in _llm_providers:
+                    if "service_type" not in p:
+                        p["service_type"] = "llm"
+                # Migrate standalone ASR fields into providers list if no ASR provider exists
+                has_asr = any(p.get("service_type") == "asr" for p in _llm_providers)
+                if not has_asr and data.get("asr_api_key") and data.get("asr_model"):
+                    _llm_providers.append({
+                        "id": "asr-default",
+                        "name": "语音识别",
+                        "protocol": "openai",
+                        "api_key": data["asr_api_key"],
+                        "base_url": data.get("asr_base_url", ""),
+                        "model": data["asr_model"],
+                        "service_type": "asr",
+                    })
+            else:
+                # Migrate from legacy fixed slots
+                _llm_providers = _migrate_legacy_llm_to_providers(data)
+            # Keep legacy fields for backward compat
             if "llm_api_key" in data:
                 settings.llm_api_key = data["llm_api_key"]
             if "llm_base_url" in data:
                 settings.llm_base_url = data["llm_base_url"]
             if "llm_model" in data:
                 settings.llm_model = data["llm_model"]
-            # Multi-model slots
-            for slot in ("fast", "standard", "advanced"):
-                for field in ("api_key", "base_url", "model"):
-                    key = f"llm_{slot}_{field}"
-                    if key in data:
-                        setattr(settings, key, data[key])
+            # Request delay
+            for _rdk in ("request_delay_min", "request_delay_max",
+                         "request_backoff_multiplier", "request_backoff_max"):
+                if _rdk in data:
+                    setattr(settings, _rdk, float(data[_rdk]))
+            if "request_batch_limit" in data:
+                settings.request_batch_limit = int(data["request_batch_limit"])
+            if "request_batch_interval_hours" in data:
+                settings.request_batch_interval_hours = float(data["request_batch_interval_hours"])
+            # 爬虫并发控制
+            for _ck in ("crawler_max_concurrent", "search_max_pages", "search_max_retries",
+                         "search_pool_size", "backfill_sync_batch_size"):
+                if _ck in data:
+                    setattr(settings, _ck, int(data[_ck]))
+            for _ck in ("search_retry_delay", "search_cooldown_base", "search_cooldown_min",
+                         "search_cooldown_max", "backfill_sync_batch_delay"):
+                if _ck in data:
+                    setattr(settings, _ck, float(data[_ck]))
+            if "search_auto_refresh" in data:
+                settings.search_auto_refresh = bool(data["search_auto_refresh"])
+            # Proxy
+            if "proxy_url" in data:
+                settings.proxy_url = data["proxy_url"]
+            if "proxy_enabled" in data:
+                settings.proxy_enabled = bool(data["proxy_enabled"])
             if "webhook_url" in data:
                 settings.webhook_url = data["webhook_url"]
             if "webhook_type" in data:
@@ -319,6 +366,8 @@ def load_persisted_settings() -> None:
                     elif isinstance(getattr(settings, _dhk, None), int):
                         val = int(val)
                     setattr(settings, _dhk, val)
+            # Sync ASR fields from providers for downstream compat
+            _sync_asr_from_providers()
             logger.info("Persisted settings loaded from file")
     except Exception as e:
         logger.warning(f"Failed to load persisted settings: {e}")
@@ -330,28 +379,31 @@ def save_persisted_settings() -> None:
         abs_path = os.path.abspath(SETTINGS_FILE)
         os.makedirs(os.path.dirname(abs_path), exist_ok=True)
         data = {
-            "default_check_interval": settings.default_check_interval,
-            "monitor_new_video_hours": settings.monitor_new_video_hours,
-            "monitor_growth_hours": settings.monitor_growth_hours,
-            "monitor_new_interval_minutes": settings.monitor_new_interval_minutes,
-            "monitor_growth_interval_minutes": settings.monitor_growth_interval_minutes,
-            "monitor_stable_interval_minutes": settings.monitor_stable_interval_minutes,
-            "monitor_sniff_interval_minutes": settings.monitor_sniff_interval_minutes,
-            "asr_api_key": settings.asr_api_key,
-            "asr_model": settings.asr_model,
+            # LLM providers (dynamic list, includes ASR/video/image types)
+            "llm_providers": _llm_providers,
+            # Legacy fields (kept for migration compat)
             "llm_api_key": settings.llm_api_key,
             "llm_base_url": settings.llm_base_url,
             "llm_model": settings.llm_model,
-            # Multi-model slots
-            "llm_fast_api_key": settings.llm_fast_api_key,
-            "llm_fast_base_url": settings.llm_fast_base_url,
-            "llm_fast_model": settings.llm_fast_model,
-            "llm_standard_api_key": settings.llm_standard_api_key,
-            "llm_standard_base_url": settings.llm_standard_base_url,
-            "llm_standard_model": settings.llm_standard_model,
-            "llm_advanced_api_key": settings.llm_advanced_api_key,
-            "llm_advanced_base_url": settings.llm_advanced_base_url,
-            "llm_advanced_model": settings.llm_advanced_model,
+            "request_delay_min": settings.request_delay_min,
+            "request_delay_max": settings.request_delay_max,
+            "request_backoff_multiplier": settings.request_backoff_multiplier,
+            "request_backoff_max": settings.request_backoff_max,
+            "request_batch_limit": settings.request_batch_limit,
+            "request_batch_interval_hours": settings.request_batch_interval_hours,
+            "crawler_max_concurrent": settings.crawler_max_concurrent,
+            "search_max_pages": settings.search_max_pages,
+            "search_max_retries": settings.search_max_retries,
+            "search_retry_delay": settings.search_retry_delay,
+            "search_cooldown_base": settings.search_cooldown_base,
+            "search_cooldown_min": settings.search_cooldown_min,
+            "search_cooldown_max": settings.search_cooldown_max,
+            "search_pool_size": settings.search_pool_size,
+            "search_auto_refresh": settings.search_auto_refresh,
+            "backfill_sync_batch_size": settings.backfill_sync_batch_size,
+            "backfill_sync_batch_delay": settings.backfill_sync_batch_delay,
+            "proxy_url": settings.proxy_url,
+            "proxy_enabled": settings.proxy_enabled,
             "webhook_url": settings.webhook_url,
             "webhook_type": settings.webhook_type,
             "tts_engine": settings.tts_engine,
@@ -412,6 +464,144 @@ def save_persisted_settings() -> None:
             json.dump(data, f)
     except Exception as e:
         logger.warning(f"Failed to save persisted settings: {e}")
+
+
+# ── LLM Providers (dynamic list) ──
+
+_llm_providers: list[dict] = []
+
+
+def get_llm_providers() -> list[dict]:
+    """获取所有LLM供应商配置。"""
+    return list(_llm_providers)
+
+
+def get_llm_provider(provider_id: str) -> Optional[dict]:
+    """按ID获取单个供应商。"""
+    for p in _llm_providers:
+        if p["id"] == provider_id:
+            return dict(p)
+    return None
+
+
+def add_llm_provider(provider: dict) -> dict:
+    """添加供应商，返回添加后的配置。ID 自动生成。"""
+    required = {"name", "protocol", "api_key", "model"}
+    for k in required:
+        if not provider.get(k):
+            raise ValueError(f"缺少必填字段: {k}")
+    if provider["protocol"] not in ("openai", "anthropic"):
+        raise ValueError("protocol 必须是 openai 或 anthropic")
+    service_type = provider.get("service_type", "llm")
+    if service_type not in ("llm", "asr", "video", "image"):
+        raise ValueError("service_type 必须是 llm/asr/video/image")
+    # 自动生成ID：如果没提供或已存在，使用 uuid 短码
+    provided_id = provider.get("id", "").strip()
+    if not provided_id or any(p["id"] == provided_id for p in _llm_providers):
+        provided_id = uuid.uuid4().hex[:8]
+    entry = {
+        "id": provided_id,
+        "name": provider["name"],
+        "protocol": provider["protocol"],
+        "api_key": provider["api_key"],
+        "base_url": provider.get("base_url", ""),
+        "model": provider["model"],
+        "service_type": service_type,
+    }
+    _llm_providers.append(entry)
+    _sync_asr_from_providers()
+    save_persisted_settings()
+    return entry
+
+
+def update_llm_provider(provider_id: str, updates: dict) -> Optional[dict]:
+    """更新供应商，返回更新后的配置。"""
+    for p in _llm_providers:
+        if p["id"] == provider_id:
+            for k in ("name", "protocol", "api_key", "base_url", "model", "service_type"):
+                if k in updates:
+                    p[k] = updates[k]
+            # 允许更新 id（重命名）
+            if "new_id" in updates and updates["new_id"] != provider_id:
+                new_id = updates["new_id"]
+                for other in _llm_providers:
+                    if other["id"] == new_id and other is not p:
+                        raise ValueError(f"ID '{new_id}' 已存在")
+                p["id"] = new_id
+            _sync_asr_from_providers()
+            save_persisted_settings()
+            return dict(p)
+    return None
+
+
+def delete_llm_provider(provider_id: str) -> bool:
+    """删除供应商。"""
+    global _llm_providers
+    before = len(_llm_providers)
+    _llm_providers = [p for p in _llm_providers if p["id"] != provider_id]
+    if len(_llm_providers) < before:
+        _sync_asr_from_providers()
+        save_persisted_settings()
+        return True
+    return False
+
+
+def _sync_asr_from_providers() -> None:
+    """将供应商列表中第一个 ASR 类型的配置同步到 settings.asr_* 字段，保持下游兼容。"""
+    for p in _llm_providers:
+        if p.get("service_type") == "asr":
+            settings.asr_api_key = p.get("api_key", "")
+            settings.asr_model = p.get("model", "fun-asr-realtime")
+            settings.asr_base_url = p.get("base_url", "")
+            return
+    # 没有 ASR 类型的供应商时清空
+    settings.asr_api_key = ""
+    settings.asr_model = "fun-asr-realtime"
+    settings.asr_base_url = ""
+
+
+def _migrate_legacy_llm_to_providers(data: dict) -> list[dict]:
+    """从旧的固定槽位格式迁移到新的动态列表。"""
+    providers = []
+    # default slot
+    if data.get("llm_api_key") and data.get("llm_model"):
+        providers.append({
+            "id": "default",
+            "name": "默认模型",
+            "protocol": "openai",
+            "api_key": data["llm_api_key"],
+            "base_url": data.get("llm_base_url", "https://openrouter.ai/api/v1"),
+            "model": data["llm_model"],
+            "service_type": "llm",
+        })
+    # fast/standard/advanced slots
+    slot_names = {"fast": "快速模型", "standard": "标准模型", "advanced": "高级模型"}
+    for slot, label in slot_names.items():
+        key = data.get(f"llm_{slot}_api_key", "")
+        model = data.get(f"llm_{slot}_model", "")
+        base = data.get(f"llm_{slot}_base_url", "")
+        if key and model:
+            providers.append({
+                "id": slot,
+                "name": label,
+                "protocol": "openai",
+                "api_key": key,
+                "base_url": base or data.get("llm_base_url", ""),
+                "model": model,
+                "service_type": "llm",
+            })
+    # Migrate legacy ASR fields into providers list
+    if data.get("asr_api_key") and data.get("asr_model"):
+        providers.append({
+            "id": "asr-default",
+            "name": "语音识别",
+            "protocol": "openai",
+            "api_key": data["asr_api_key"],
+            "base_url": data.get("asr_base_url", ""),
+            "model": data["asr_model"],
+            "service_type": "asr",
+        })
+    return providers
 
 
 # Load on module import

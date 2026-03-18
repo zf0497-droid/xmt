@@ -1,7 +1,8 @@
-"""ARQ task retry helper with exponential backoff."""
+"""ARQ task retry helper with exponential backoff + random jitter."""
 
 import asyncio
 import logging
+import random
 from datetime import datetime
 from typing import Callable, Any
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,12 +13,12 @@ logger = logging.getLogger(__name__)
 async def retry_with_backoff(
     func: Callable,
     max_retries: int = 3,
-    base_delay: float = 2.0,
+    base_delay: float = 5.0,
     *args,
     **kwargs
 ) -> tuple[bool, Any]:
     """
-    Execute function with exponential backoff retry.
+    Execute function with exponential backoff retry + random jitter.
 
     Returns:
         (success: bool, result: Any)
@@ -28,11 +29,12 @@ async def retry_with_backoff(
             return True, result
         except Exception as e:
             if attempt < max_retries - 1:
-                delay = base_delay * (2 ** attempt)
-                logger.warning(f"Attempt {attempt + 1} failed, retrying in {delay}s: {e}")
+                # 指数退避 + 随机抖动（避免多个任务同时重试）
+                delay = base_delay * (2 ** attempt) + random.uniform(1, 5)
+                logger.warning(f"第{attempt + 1}次失败，{delay:.1f}秒后重试: {e}")
                 await asyncio.sleep(delay)
             else:
-                logger.error(f"All {max_retries} attempts failed: {e}")
+                logger.error(f"全部{max_retries}次尝试均失败: {e}")
                 return False, str(e)
 
 

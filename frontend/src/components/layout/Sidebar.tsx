@@ -4,6 +4,8 @@ import {
   Database,
   Settings,
   Flame,
+  Activity,
+  Sparkles,
 } from "lucide-react"
 import { cn } from "@/lib/utils"
 
@@ -20,6 +22,18 @@ const mainNavItems = [
     icon: Database,
     label: "资源",
     description: "博主 · 音频 · 视频",
+  },
+  {
+    to: "/creation",
+    icon: Sparkles,
+    label: "创作",
+    description: "文案 · 原创 · 二创",
+  },
+  {
+    to: "/monitor",
+    icon: Activity,
+    label: "监控",
+    description: "实时状态",
   },
 ]
 

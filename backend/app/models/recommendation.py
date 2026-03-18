@@ -16,7 +16,7 @@ class Recommendation(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     video_id = Column(Integer, ForeignKey("videos.id", ondelete="CASCADE"), nullable=False, index=True)
-    demand_profile_id = Column(Integer, ForeignKey("demand_profiles.id", ondelete="CASCADE"), nullable=False, index=True)
+    demand_profile_id = Column(Integer, nullable=True, index=True)
 
     # ── Scoring ──
     composite_score = Column(Float, default=0.0)  # Normalized 0-100

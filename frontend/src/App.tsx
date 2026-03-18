@@ -9,9 +9,12 @@ import Dashboard from "@/pages/Dashboard"
 import ResourceHub from "@/pages/ResourceHub"
 import Settings from "@/pages/Settings"
 import IntentionConfig from "@/pages/IntentionConfig"
+import MonitorDashboard from "@/pages/MonitorDashboard"
+import ContentCreation from "@/pages/ContentCreation"
 
 // Detail sub-pages (still need direct routes)
 import AuthorDetail from "@/pages/AuthorDetail"
+import AuthorCompare from "@/pages/AuthorCompare"
 import VideoDetail from "@/pages/VideoDetail"
 
 // Onboarding
@@ -77,9 +80,11 @@ function App() {
             <Route path="/resources" element={<ResourceHub />} />
             <Route path="/settings" element={<Settings />} />
             <Route path="/intention-config" element={<IntentionConfig />} />
+            <Route path="/monitor" element={<MonitorDashboard />} />
 
             {/* ── Detail sub-pages ── */}
             <Route path="/authors/:id" element={<AuthorDetail />} />
+            <Route path="/authors/compare" element={<AuthorCompare />} />
             <Route path="/videos/:id" element={<VideoDetail />} />
 
             {/* ── Legacy route redirects ── */}
@@ -90,7 +95,7 @@ function App() {
             <Route path="/authors" element={<Navigate to="/resources" replace />} />
             <Route path="/videos" element={<Navigate to="/resources" replace />} />
             <Route path="/library" element={<Navigate to="/resources" replace />} />
-            <Route path="/creation" element={<Navigate to="/" replace />} />
+            <Route path="/creation" element={<ContentCreation />} />
             <Route path="/media-assets" element={<Navigate to="/resources" replace />} />
             <Route path="/media-library" element={<Navigate to="/resources" replace />} />
             <Route path="/topics" element={<Navigate to="/" replace />} />

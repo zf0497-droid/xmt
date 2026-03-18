@@ -94,9 +94,9 @@ export function Header() {
   const [panelOpen, setPanelOpen] = useState(false)
   const [activeTab, setActiveTab] = useState("all")
 
-  const { data: monitorStatus } = useQuery({
-    queryKey: ["monitor-status"],
-    queryFn: settingsApi.monitorStatus,
+  const { data: autoPipelineData } = useQuery({
+    queryKey: ["auto-pipeline"],
+    queryFn: settingsApi.getAutoPipeline,
     refetchInterval: 10000,
   })
 
@@ -138,7 +138,7 @@ export function Header() {
     },
   })
 
-  const isRunning = monitorStatus?.is_running
+  const isAutoEnabled = autoPipelineData?.auto_enabled
   const hasCookie = cookieStatus?.has_cookie
   const unreadTotal = unreadData?.total || 0
   const notifications = notifData?.items || []
@@ -167,10 +167,10 @@ export function Header() {
           {hasCookie ? "Cookie 已配置" : "未配置 Cookie"}
         </div>
 
-        {/* Monitor Status */}
-        <div className={cn("flex items-center gap-1.5 text-xs", isRunning ? "text-green-400" : "text-zinc-500")}>
-          <Circle className={cn("h-2 w-2 fill-current", isRunning && "animate-pulse")} />
-          {isRunning ? "监控运行中" : "监控已停止"}
+        {/* Auto Pipeline Status */}
+        <div className={cn("flex items-center gap-1.5 text-xs", isAutoEnabled ? "text-green-400" : "text-zinc-500")}>
+          <Circle className={cn("h-2 w-2 fill-current", isAutoEnabled && "animate-pulse")} />
+          {isAutoEnabled ? "自动更新中" : "自动更新关闭"}
         </div>
 
         {/* Notification Bell */}

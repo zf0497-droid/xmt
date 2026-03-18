@@ -102,6 +102,26 @@ async def extract_transcript(
         except Exception as e:
             logger.warning(f"[Layer 3] URL refresh before ASR failed: {e}")
 
+        # 如果仍没有video_url，用真实Cookie重新获取视频详情
+        if not video_url:
+            logger.info(f"[Layer 3] No video URL, trying fetch_video_detail with real cookie for {video.aweme_id}")
+            try:
+                from app.config import get_cookie
+                real_cookie = get_cookie()
+                if real_cookie:
+                    detail = await fetch_video_detail(video.aweme_id, cookie_str=real_cookie, bypass_breaker=True)
+                    if detail and detail.get("video_url"):
+                        video_url = detail["video_url"]
+                        # 同时更新数据库
+                        video = await upsert_video_ssot(
+                            db, aweme_id=video.aweme_id, author_id=video.author_id,
+                            video_url=video_url,
+                        )
+                        await db.flush()
+                        logger.info(f"[Layer 3] Got video URL via real cookie: {video_url[:80]}...")
+            except Exception as e:
+                logger.warning(f"[Layer 3] Real cookie fetch failed: {e}")
+
         if not video_url:
             logger.info("[Layer 3] No video URL available, skipping ASR")
         else:

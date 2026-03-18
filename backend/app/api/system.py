@@ -16,61 +16,53 @@ _backfill_progress = {"running": False, "done": 0, "total": 0, "current": ""}
 
 @router.get("/status")
 async def system_status():
-    import redis
-    from app.config import settings
-    from app.services.scheduler_service import get_running_tasks, get_scheduler_status
     from app.services.search_throttle import throttle
-    from app.core.arq_tasks import get_arq_pool
+    from app.services.pipeline_service import get_auto_config, list_pipelines
+    from app.database import engine
+    from app.models.sync_task import SyncTask
+    from sqlalchemy import text
 
-    # Check Redis
-    redis_status = {"status": "unknown", "message": ""}
+    # Check PostgreSQL
+    db_status = {"status": "unknown", "message": ""}
     try:
-        r = redis.Redis(host=settings.REDIS_HOST, port=settings.REDIS_PORT, db=settings.REDIS_DB)
-        r.ping()
-        redis_status = {"status": "ok", "message": "Connected"}
+        async with engine.connect() as conn:
+            await conn.execute(text("SELECT 1"))
+        db_status = {"status": "ok", "message": "PostgreSQL connected"}
     except Exception as e:
-        redis_status = {"status": "error", "message": str(e)}
+        db_status = {"status": "error", "message": str(e)}
 
-    # Check ARQ Worker status
-    arq_status = {"status": "unknown", "jobs": [], "queue_length": 0}
+    # Task queue status
+    queue_status = {"status": "ok", "pending": 0, "running": 0}
     try:
-        pool = await get_arq_pool()
-        # Get queue length
-        queue_length = await pool.zcard("arq:queue")
-
-        # Get in-progress jobs
-        in_progress_keys = await pool.keys("arq:job:*")
-        jobs = []
-        for key in in_progress_keys[:10]:  # Limit to 10 jobs
-            job_data = await pool.get(key)
-            if job_data:
-                import json
-                try:
-                    job_info = json.loads(job_data)
-                    jobs.append({
-                        "function": job_info.get("function", "unknown"),
-                        "enqueue_time": job_info.get("enqueue_time"),
-                        "job_id": key.decode().split(":")[-1] if isinstance(key, bytes) else key.split(":")[-1]
-                    })
-                except:
-                    pass
-
-        arq_status = {
-            "status": "ok" if queue_length >= 0 else "error",
-            "jobs": jobs,
-            "queue_length": queue_length,
-            "active_jobs": len(jobs)
-        }
+        async with AsyncSessionLocal() as db:
+            pending = (await db.execute(
+                select(func.count(SyncTask.id)).where(SyncTask.status == "pending")
+            )).scalar() or 0
+            running = (await db.execute(
+                select(func.count(SyncTask.id)).where(SyncTask.status == "running")
+            )).scalar() or 0
+            queue_status = {"status": "ok", "pending": pending, "running": running}
     except Exception as e:
-        arq_status = {"status": "error", "message": str(e)[:100], "jobs": [], "queue_length": 0}
+        queue_status = {"status": "error", "message": str(e)[:100]}
+
+    # Auto-pipeline status
+    auto_config = get_auto_config()
+    pipelines = await list_pipelines()
+    active_pipeline = next(
+        (p for p in pipelines if p["status"] in ("running", "paused")), None
+    )
 
     return {
-        "tasks": get_running_tasks(),
-        "scheduler": get_scheduler_status(),
+        "tasks": [],
         "throttle": throttle.status(),
-        "redis": redis_status,
+        "database": db_status,
         "backfill": dict(_backfill_progress),
-        "arq": arq_status,
+        "queue": queue_status,
+        "auto_pipeline": {
+            "enabled": auto_config.get("auto_enabled", False),
+            "interval_minutes": auto_config.get("auto_interval_minutes", 30),
+            "active_pipeline": active_pipeline,
+        },
     }
 
 
@@ -157,6 +149,31 @@ async def _run_full_backfill():
             _backfill_progress["current"] = ""
     finally:
         _backfill_progress["running"] = False
+
+
+@router.get("/circuit-breaker")
+async def circuit_breaker_status():
+    """返回熔断器状态、失败率、剩余冷却时间。"""
+    from app.services.rate_limiter_service import get_circuit_breaker, get_rate_limiter
+    cb = get_circuit_breaker()
+    limiter = get_rate_limiter()
+    return {
+        "circuit_breaker": cb.get_status(),
+        "rate_limiter": limiter.get_stats(),
+    }
+
+
+@router.post("/circuit-breaker/reset")
+async def reset_circuit_breaker():
+    """手动重置熔断器到 CLOSED 状态。"""
+    from app.services.rate_limiter_service import get_circuit_breaker, CircuitState
+    cb = get_circuit_breaker()
+    cb.state = CircuitState.CLOSED
+    cb._consecutive_failures = 0
+    cb._consecutive_probe_successes = 0
+    cb._current_open_duration = cb.base_open_duration
+    cb._results.clear()
+    return {"status": "ok", "message": "熔断器已重置"}
 
 
 @router.post("/scan-zero-values")

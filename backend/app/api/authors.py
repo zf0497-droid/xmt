@@ -26,27 +26,76 @@ async def list_authors(
     group: Optional[str] = None,
     search: Optional[str] = None,
     monitoring_only: bool = False,
-    sort_by: str = Query("created_at", description="Sort field: created_at, follower_count, nickname"),
+    monitoring: Optional[bool] = None,
+    sort_by: str = Query("created_at", description="Sort field"),
     sort_order: str = Query("desc", description="Sort order: asc, desc"),
+    follower_min: Optional[int] = None,
+    follower_max: Optional[int] = None,
+    location: Optional[str] = None,
+    created_days: Optional[int] = None,
     db: AsyncSession = Depends(get_db),
 ):
     """List all authors with pagination and filters."""
+    # monitoring 参数优先（支持 true/false/不传三态），兼容旧 monitoring_only
+    effective_monitoring = monitoring if monitoring is not None else (True if monitoring_only else None)
+
     authors, total = await author_service.get_authors(
         db, page=page, page_size=page_size,
-        group=group, search=search, monitoring_only=monitoring_only,
+        group=group, search=search, monitoring=effective_monitoring,
         sort_by=sort_by, sort_order=sort_order,
+        follower_min=follower_min, follower_max=follower_max,
+        location=location, created_days=created_days,
     )
 
     # Enrich with video counts
     items = []
     for author in authors:
+        from app.services.follower_snapshot_service import get_yesterday_growth
+        from app.services.author_group_service import get_author_groups
+
         total_videos = (await db.execute(
             select(func.count(Video.id)).where(Video.author_id == author.id)
         )).scalar() or 0
 
+        growth = await get_yesterday_growth(db, author.id)
+        groups = await get_author_groups(db, author.id)
+
+        # 起号时间：最早视频发布时间
+        first_publish = (await db.execute(
+            select(func.min(Video.publish_time)).where(
+                Video.author_id == author.id,
+                Video.publish_time.isnot(None),
+            )
+        )).scalar()
+
+        # 月更频率：基于最近3条视频的发布间隔
+        publish_freq = None
+        recent_times_result = await db.execute(
+            select(Video.publish_time).where(
+                Video.author_id == author.id,
+                Video.publish_time.isnot(None),
+            ).order_by(Video.publish_time.desc()).limit(3)
+        )
+        recent_times = [r[0] for r in recent_times_result.all()]
+        if len(recent_times) >= 2:
+            intervals = []
+            for i in range(len(recent_times) - 1):
+                delta = (recent_times[i] - recent_times[i + 1]).total_seconds()
+                if delta > 0:
+                    intervals.append(delta)
+            if intervals:
+                avg_interval_days = (sum(intervals) / len(intervals)) / 86400
+                if avg_interval_days > 0:
+                    publish_freq = round(30 / avg_interval_days, 1)
+
         item = AuthorResponse.model_validate(author)
         item.total_video_count = total_videos
         item.viral_video_count = 0
+        item.yesterday_growth = growth["growth"]
+        item.growth_trend = growth["trend"]
+        item.groups = groups
+        item.first_publish_at = first_publish
+        item.publish_frequency = publish_freq
         items.append(item)
 
     return {
@@ -347,11 +396,30 @@ async def refresh_author(
 async def backfill_incomplete_profiles(
     db: AsyncSession = Depends(get_db),
 ):
-    """Trigger immediate profile backfill for all authors with missing info."""
-    import asyncio
-    from app.services.scheduler_service import _backfill_incomplete_authors_job
-    asyncio.create_task(_backfill_incomplete_authors_job())
-    return {"success": True, "message": "已启动博主资料补全任务"}
+    """Trigger immediate profile backfill for all authors with missing info.
+
+    Uses the pipeline's stage 1 (author_info) mechanism via sync tasks.
+    """
+    from sqlalchemy import or_
+    from app.services.task_worker_service import enqueue_task as _eq
+
+    result = await db.execute(
+        select(Author).where(
+            or_(
+                Author.avatar_url == "",
+                Author.avatar_url.is_(None),
+                Author.nickname == "Unknown",
+                Author.nickname == "",
+                Author.follower_count == 0,
+            )
+        ).limit(10)
+    )
+    incomplete = result.scalars().all()
+    for author in incomplete:
+        await _eq(db, "author_info", author.id,
+                  target_name=author.nickname or str(author.id),
+                  priority=50, triggered_by="backfill")
+    return {"success": True, "message": f"已排队 {len(incomplete)} 个博主资料补全任务"}
 
 
 @router.post("/backfill-new-works")
@@ -359,10 +427,26 @@ async def backfill_new_work_recommendations(
     db: AsyncSession = Depends(get_db),
 ):
     """Trigger immediate backfill of new_work recommendations for today's videos."""
-    import asyncio
-    from app.services.scheduler_service import _backfill_new_work_recommendations_job
-    asyncio.create_task(_backfill_new_work_recommendations_job())
-    return {"success": True, "message": "已启动今日新作品推荐回填"}
+    from datetime import datetime, timedelta
+    from app.models.video import Video
+    from app.services.monitor_helpers import inject_new_work_recommendations
+
+    yesterday = datetime.utcnow() - timedelta(hours=24)
+    authors_result = await db.execute(
+        select(Author).where(Author.is_monitoring == True)
+    )
+    count = 0
+    for author in authors_result.scalars().all():
+        vids = (await db.execute(
+            select(Video).where(
+                Video.author_id == author.id,
+                Video.created_at >= yesterday,
+            )
+        )).scalars().all()
+        if vids:
+            await inject_new_work_recommendations(db, vids, author)
+            count += len(vids)
+    return {"success": True, "message": f"已回填 {count} 个新作品推荐"}
 
 
 @router.post("/sync-to-discovered")
@@ -388,3 +472,95 @@ async def sync_all_to_discovered(db: AsyncSession = Depends(get_db)):
         "synced": synced,
         "errors": errors[:10] if errors else []
     }
+
+
+@router.post("/compare")
+async def compare_authors(
+    author_ids: list[int],
+    db: AsyncSession = Depends(get_db),
+):
+    """Compare multiple authors."""
+    from app.services.follower_snapshot_service import get_yesterday_growth
+
+    result = []
+    for author_id in author_ids:
+        author = await db.get(Author, author_id)
+        if not author:
+            continue
+
+        growth = await get_yesterday_growth(db, author_id)
+
+        result.append({
+            "id": author.id,
+            "nickname": author.nickname,
+            "avatar_url": author.avatar_url,
+            "follower_count": author.follower_count,
+            "aweme_count": author.aweme_count,
+            "total_favorited": author.total_favorited,
+            "yesterday_growth": growth["growth"],
+            "growth_trend": growth["trend"],
+            "avg_intention_count": author.avg_intention_count,
+            "intention_work_rate": author.intention_work_rate,
+        })
+
+    return {"authors": result}
+
+
+@router.post("/{author_id}/create-content")
+async def create_content(
+    author_id: int,
+    db: AsyncSession = Depends(get_db),
+):
+    """Generate content using LLM based on author's data."""
+    from app.services.llm_creation_service import prepare_author_data, call_llm_api
+    from app.config import settings
+
+    data = await prepare_author_data(db, author_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="Author not found")
+
+    llm_result = await call_llm_api(
+        data,
+        api_key=settings.llm_api_key,
+        base_url=settings.llm_base_url
+    )
+
+    return llm_result
+
+
+@router.post("/{author_id}/groups")
+async def add_to_group(
+    author_id: int,
+    group_name: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Add author to a group."""
+    from app.services.author_group_service import add_author_to_group
+
+    success = await add_author_to_group(db, author_id, group_name)
+    return {"success": success}
+
+
+@router.delete("/{author_id}/groups/{group_name}")
+async def remove_from_group(
+    author_id: int,
+    group_name: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Remove author from a group."""
+    from app.services.author_group_service import remove_author_from_group
+
+    success = await remove_author_from_group(db, author_id, group_name)
+    return {"success": success}
+
+
+@router.get("/{author_id}/groups")
+async def get_author_groups_api(
+    author_id: int,
+    db: AsyncSession = Depends(get_db),
+):
+    """Get all groups an author belongs to."""
+    from app.services.author_group_service import get_author_groups
+
+    groups = await get_author_groups(db, author_id)
+    return {"groups": groups}

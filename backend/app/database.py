@@ -56,18 +56,33 @@ async def create_tables():
         from app.models.cookie_pool import CookieEntry  # noqa: F401
         from app.models.follower_snapshot import FollowerSnapshot  # noqa: F401
         from app.models.author_group import author_groups  # noqa: F401
-        from app.models.prompt_module import PromptModule  # noqa: F401
         from app.models.creation_task import CreationTask  # noqa: F401
+        from app.models.prompt_template import PromptTemplate, TemplateModule  # noqa: F401
+        from app.models.company_profile import CompanyProfileField  # noqa: F401
+        from app.models.chat import ChatSession, ChatMessage  # noqa: F401
+        from app.models.content_library import ContentCategory, ContentItem  # noqa: F401
         await conn.run_sync(Base.metadata.create_all)
 
-    # Ensure new columns exist on existing tables (SQLite ALTER TABLE)
-    async with engine.begin() as conn:
-        for alter_sql in [
-            "ALTER TABLE search_keywords ADD COLUMN search_publish_days INTEGER DEFAULT 0",
-        ]:
-            try:
+    # Ensure new columns exist on existing tables
+    # Each ALTER runs in its own transaction — PG aborts the whole tx on error
+    for alter_sql in [
+        "ALTER TABLE search_keywords ADD COLUMN search_publish_days INTEGER DEFAULT 0",
+        "ALTER TABLE creation_tasks ADD COLUMN template_id INTEGER",
+        "ALTER TABLE creation_tasks ADD COLUMN session_id INTEGER",
+        "ALTER TABLE creation_tasks ADD COLUMN word_count INTEGER DEFAULT 0",
+        "ALTER TABLE content_categories ADD COLUMN updated_at TIMESTAMP DEFAULT NOW()",
+        "ALTER TABLE content_items ALTER COLUMN title DROP NOT NULL",
+        "ALTER TABLE content_items ALTER COLUMN title SET DEFAULT ''",
+        "ALTER TABLE chat_sessions ADD COLUMN model_slot VARCHAR(30) DEFAULT 'default'",
+        "ALTER TABLE chat_sessions ADD COLUMN context_turns INTEGER DEFAULT 4",
+        "ALTER TABLE chat_messages ADD COLUMN metadata TEXT DEFAULT '{}'",
+        "ALTER TABLE chat_sessions ALTER COLUMN template_id DROP NOT NULL",
+        "ALTER TABLE prompt_templates ADD COLUMN requires_source BOOLEAN DEFAULT FALSE",
+    ]:
+        try:
+            async with engine.begin() as conn:
                 await conn.execute(text(alter_sql))
-            except Exception:
-                pass  # Column already exists
+        except Exception:
+            pass  # Column already exists or already altered
 
     logger.info("Database tables created/verified")

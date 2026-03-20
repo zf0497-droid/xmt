@@ -233,15 +233,22 @@ export const settingsApi = {
   updateAutoPipeline: (data: { auto_enabled?: boolean; auto_interval_minutes?: number; auto_stages?: number[]; auto_author_filter?: string }) =>
     request<any>("/settings/auto-pipeline", { method: "PUT", body: JSON.stringify(data) }),
   testProxy: () => request<any>("/settings/test-proxy", { method: "POST" }),
-  // LLM Providers CRUD
+  // LLM Providers CRUD (two-level: provider → models)
   listLlmProviders: () => request<any>("/settings/llm-providers"),
-  createLlmProvider: (data: { name: string; protocol: string; api_key: string; base_url?: string; model: string; service_type?: string }) =>
+  createLlmProvider: (data: { name: string; protocol: string; api_key: string; base_url?: string }) =>
     request<any>("/settings/llm-providers", { method: "POST", body: JSON.stringify(data) }),
-  updateLlmProvider: (id: string, data: { name?: string; protocol?: string; api_key?: string; base_url?: string; model?: string; service_type?: string; new_id?: string }) =>
+  updateLlmProvider: (id: string, data: { name?: string; protocol?: string; api_key?: string; base_url?: string; new_id?: string }) =>
     request<any>(`/settings/llm-providers/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(data) }),
   deleteLlmProvider: (id: string) =>
     request<any>(`/settings/llm-providers/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  testLlm: (providerId?: string) => request<any>(providerId ? `/settings/test-llm?provider_id=${encodeURIComponent(providerId)}` : "/settings/test-llm", { method: "POST" }),
+  // Model-level CRUD
+  addModelToProvider: (providerId: string, data: { name: string; model: string; service_type?: string }) =>
+    request<any>(`/settings/llm-providers/${encodeURIComponent(providerId)}/models`, { method: "POST", body: JSON.stringify(data) }),
+  updateModel: (providerId: string, modelId: string, data: { name?: string; model?: string; service_type?: string }) =>
+    request<any>(`/settings/llm-providers/${encodeURIComponent(providerId)}/models/${encodeURIComponent(modelId)}`, { method: "PUT", body: JSON.stringify(data) }),
+  deleteModel: (providerId: string, modelId: string) =>
+    request<any>(`/settings/llm-providers/${encodeURIComponent(providerId)}/models/${encodeURIComponent(modelId)}`, { method: "DELETE" }),
+  testLlm: (modelId?: string) => request<any>(modelId ? `/settings/test-llm?model_id=${encodeURIComponent(modelId)}` : "/settings/test-llm", { method: "POST" }),
   testLlmAdhoc: (data: { protocol: string; api_key: string; base_url?: string; model: string; service_type?: string }) =>
     request<any>("/settings/test-llm-adhoc", { method: "POST", body: JSON.stringify(data) }),
   testMinimax: () => request<any>("/settings/test-minimax", { method: "POST" }),
@@ -713,48 +720,6 @@ export const creationApi = {
   getVersions: (id: number) => request<any>(`/creation/records/${id}/versions`),
   clearAllRecords: () => request<any>("/creation/records/clear-all", { method: "DELETE" }),
 
-  // ── Prompt Modules ──
-  listModules: () => request<any>("/creation/modules"),
-  createModule: (data: { name: string; slug: string; category?: string; description?: string; prompt_text: string; sort_order?: number }) =>
-    request<any>("/creation/modules", { method: "POST", body: JSON.stringify(data) }),
-  updateModule: (id: number, data: { name?: string; description?: string; prompt_text?: string; category?: string; is_active?: boolean; sort_order?: number }) =>
-    request<any>(`/creation/modules/${id}`, { method: "PUT", body: JSON.stringify(data) }),
-  deleteModule: (id: number) =>
-    request<any>(`/creation/modules/${id}`, { method: "DELETE" }),
-  seedModules: () =>
-    request<any>("/creation/modules/seed", { method: "POST" }),
-  reorderModules: (ids: number[]) =>
-    request<any>("/creation/modules/reorder", { method: "POST", body: JSON.stringify({ ids }) }),
-
-  // ── Generation (SSE) ──
-  // These return fetch Response for SSE streaming - consumed manually
-  generateStream: (body: {
-    module_ids: number[]
-    model_slot?: string
-    version_count?: number
-    topic?: string
-    custom_instruction?: string
-  }) =>
-    fetch("/api/creation/generate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
-  recreateStream: (body: {
-    module_ids: number[]
-    model_slot?: string
-    version_count?: number
-    source_text: string
-    source_url?: string
-    source_platform?: string
-    custom_instruction?: string
-  }) =>
-    fetch("/api/creation/recreate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
-
   // ── Extract (SSE) ──
   extractStream: (url: string) =>
     fetch("/api/creation/extract", {
@@ -783,6 +748,107 @@ export const creationApi = {
   getTask: (id: number) => request<any>(`/creation/tasks/${id}`),
   deleteTask: (id: number) =>
     request<any>(`/creation/tasks/${id}`, { method: "DELETE" }),
+
+  // ── Prompts ──
+  listPrompts: () => request<any>("/creation/prompts"),
+  createPrompt: (data: any) =>
+    request<any>("/creation/prompts", { method: "POST", body: JSON.stringify(data) }),
+  updatePrompt: (id: number, data: any) =>
+    request<any>(`/creation/prompts/${id}`, { method: "PUT", body: JSON.stringify(data) }),
+  deletePrompt: (id: number) =>
+    request<any>(`/creation/prompts/${id}`, { method: "DELETE" }),
+  clonePrompt: (id: number) =>
+    request<any>(`/creation/prompts/${id}/clone`, { method: "POST" }),
+  seedPrompts: () =>
+    request<any>("/creation/prompts/seed", { method: "POST" }),
+  reorderPrompts: (ids: number[]) =>
+    request<any>("/creation/prompts/reorder", { method: "POST", body: JSON.stringify({ ids }) }),
+
+  // ── Prompt Modules ──
+  getPromptModules: (promptId: number) =>
+    request<any>(`/creation/prompts/${promptId}/modules`),
+  createPromptModule: (promptId: number, data: any) =>
+    request<any>(`/creation/prompts/${promptId}/modules`, { method: "POST", body: JSON.stringify(data) }),
+  updatePromptModule: (promptId: number, moduleId: number, data: any) =>
+    request<any>(`/creation/prompts/${promptId}/modules/${moduleId}`, { method: "PUT", body: JSON.stringify(data) }),
+  deletePromptModule: (promptId: number, moduleId: number) =>
+    request<any>(`/creation/prompts/${promptId}/modules/${moduleId}`, { method: "DELETE" }),
+  reorderPromptModules: (promptId: number, ids: number[]) =>
+    request<any>(`/creation/prompts/${promptId}/modules/reorder`, { method: "POST", body: JSON.stringify({ ids }) }),
+
+  // Backward compat aliases
+  listTemplates: () => request<any>("/creation/prompts"),
+  createTemplate: (data: any) =>
+    request<any>("/creation/prompts", { method: "POST", body: JSON.stringify(data) }),
+  updateTemplate: (id: number, data: any) =>
+    request<any>(`/creation/prompts/${id}`, { method: "PUT", body: JSON.stringify(data) }),
+  deleteTemplate: (id: number) =>
+    request<any>(`/creation/prompts/${id}`, { method: "DELETE" }),
+  cloneTemplate: (id: number) =>
+    request<any>(`/creation/prompts/${id}/clone`, { method: "POST" }),
+  seedTemplates: () =>
+    request<any>("/creation/prompts/seed", { method: "POST" }),
+  getTemplateModules: (templateId: number) =>
+    request<any>(`/creation/prompts/${templateId}/modules`),
+  createTemplateModule: (templateId: number, data: any) =>
+    request<any>(`/creation/prompts/${templateId}/modules`, { method: "POST", body: JSON.stringify(data) }),
+  updateTemplateModule: (templateId: number, moduleId: number, data: any) =>
+    request<any>(`/creation/prompts/${templateId}/modules/${moduleId}`, { method: "PUT", body: JSON.stringify(data) }),
+  deleteTemplateModule: (templateId: number, moduleId: number) =>
+    request<any>(`/creation/prompts/${templateId}/modules/${moduleId}`, { method: "DELETE" }),
+  reorderTemplateModules: (templateId: number, ids: number[]) =>
+    request<any>(`/creation/prompts/${templateId}/modules/reorder`, { method: "POST", body: JSON.stringify({ ids }) }),
+
+  // ── Content Library ──
+  listContentCategories: () => request<any>("/creation/content-categories"),
+  createContentCategory: (data: { name: string; sort_order?: number }) =>
+    request<any>("/creation/content-categories", { method: "POST", body: JSON.stringify(data) }),
+  updateContentCategory: (id: number, data: { name?: string; sort_order?: number }) =>
+    request<any>(`/creation/content-categories/${id}`, { method: "PUT", body: JSON.stringify(data) }),
+  deleteContentCategory: (id: number) =>
+    request<any>(`/creation/content-categories/${id}`, { method: "DELETE" }),
+
+  listContents: (params?: { category_id?: number; search?: string }) => {
+    const qs = params ? "?" + new URLSearchParams(
+      Object.entries(params).filter(([_, v]) => v !== undefined && v !== "").map(([k, v]) => [k, String(v)])
+    ).toString() : ""
+    return request<any>(`/creation/contents${qs}`)
+  },
+  createContent: (data: { title?: string; content: string; category_id: number; tags?: string[] }) =>
+    request<any>("/creation/contents", { method: "POST", body: JSON.stringify(data) }),
+  batchCreateContents: (data: { texts: string[]; category_id: number }) =>
+    request<any>("/creation/contents/batch", { method: "POST", body: JSON.stringify(data) }),
+  updateContent: (id: number, data: { title?: string; content?: string; category_id?: number; tags?: string[]; is_active?: boolean }) =>
+    request<any>(`/creation/contents/${id}`, { method: "PUT", body: JSON.stringify(data) }),
+  deleteContent: (id: number) =>
+    request<any>(`/creation/contents/${id}`, { method: "DELETE" }),
+  resolveContentRefs: (text: string) =>
+    request<any>("/creation/resolve-refs", { method: "POST", body: JSON.stringify({ text }) }),
+
+  // ── Company Profile Fields ──
+  listProfileFields: () => request<any[]>("/creation/profile-fields"),
+  createProfileField: (data: any) =>
+    request<any>("/creation/profile-fields", { method: "POST", body: JSON.stringify(data) }),
+  updateProfileField: (id: number, data: any) =>
+    request<any>(`/creation/profile-fields/${id}`, { method: "PUT", body: JSON.stringify(data) }),
+  deleteProfileField: (id: number) =>
+    request<any>(`/creation/profile-fields/${id}`, { method: "DELETE" }),
+  reorderProfileFields: (ids: number[]) =>
+    request<any>("/creation/profile-fields/reorder", { method: "POST", body: JSON.stringify({ ids }) }),
+
+  // ── Chat Sessions ──
+  createChatSession: (data: any) =>
+    request<any>("/creation/chat/sessions", { method: "POST", body: JSON.stringify(data) }),
+  listChatSessions: () => request<any>("/creation/chat/sessions"),
+  getChatSession: (id: number) => request<any>(`/creation/chat/sessions/${id}`),
+  deleteChatSession: (id: number) =>
+    request<any>(`/creation/chat/sessions/${id}`, { method: "DELETE" }),
+  updateChatSession: (id: number, data: { model_slot?: string; title?: string; context_turns?: number }) =>
+    request<any>(`/creation/chat/sessions/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
+  deleteMessage: (sessionId: number, messageId: number) =>
+    request<any>(`/creation/chat/sessions/${sessionId}/messages/${messageId}`, { method: "DELETE" }),
+  messageToLibrary: (sessionId: number, messageId: number, data: { category_id: number; title?: string }) =>
+    request<any>(`/creation/chat/sessions/${sessionId}/messages/${messageId}/to-library`, { method: "POST", body: JSON.stringify(data) }),
 }
 
 // ── Media Production API (Phase 3) ──

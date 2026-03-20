@@ -1,19 +1,9 @@
 import { useQuery } from "@tanstack/react-query"
 import { systemApi } from "@/lib/api"
-import { useSyncExternalStore, useState } from "react"
-import { ChevronUp, ChevronDown, Activity, Loader2, Search, Eye, Zap, Brain, Users, Database } from "lucide-react"
+import { useSyncExternalStore } from "react"
+import { Loader2 } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { subscribe as smSubscribe, getSnapshot as smGetSnapshot } from "@/lib/searchManager"
-
-const TASK_ICONS: Record<string, typeof Activity> = {
-  keyword_search: Search,
-  author_monitor: Eye,
-  video_monitor: Zap,
-  manual_search: Search,
-  post_processing: Brain,
-  backfill: Users,
-  queue_worker: Database,
-}
 
 const TASK_LABELS: Record<string, string> = {
   keyword_search: "关键词搜索",
@@ -25,14 +15,7 @@ const TASK_LABELS: Record<string, string> = {
   queue_worker: "队列任务",
 }
 
-function formatElapsed(s: number): string {
-  if (s < 60) return `${s}s`
-  return `${Math.floor(s / 60)}m${s % 60}s`
-}
-
 export function StatusBar() {
-  const [expanded, setExpanded] = useState(false)
-
   const { data } = useQuery({
     queryKey: ["system-status"],
     queryFn: systemApi.status,
@@ -50,7 +33,6 @@ export function StatusBar() {
 
   const allTasks = [...backendTasks]
 
-  // Add queue worker tasks
   if ((queue?.running ?? 0) > 0) {
     allTasks.unshift({
       type: "queue_worker",
@@ -91,11 +73,7 @@ export function StatusBar() {
   const showProgress = (pp && pp.status === "running") || backfill?.running
 
   return (
-    <div className={cn(
-      "fixed bottom-0 left-52 right-0 z-40 border-t transition-all",
-      "bg-[#0d0d1a]/95 backdrop-blur-sm border-border/40",
-      expanded ? "shadow-lg" : ""
-    )}>
+    <div className="fixed bottom-0 left-52 right-0 z-40 border-t bg-[#0d0d1a]/95 backdrop-blur-sm border-border/40">
       {showProgress && (
         <div className="absolute top-0 left-0 right-0 h-[2px] bg-muted">
           <div
@@ -104,10 +82,7 @@ export function StatusBar() {
           />
         </div>
       )}
-      <div
-        className="flex items-center justify-between px-4 h-7 cursor-pointer select-none"
-        onClick={() => setExpanded((v) => !v)}
-      >
+      <div className="flex items-center justify-between px-4 h-7">
         <div className="flex items-center gap-2 text-[11px] min-w-0 overflow-hidden">
           <div className={cn(
             "h-1.5 w-1.5 rounded-full shrink-0",
@@ -116,7 +91,7 @@ export function StatusBar() {
           {backfill?.running ? (
             <span className="flex items-center gap-1.5 text-primary truncate">
               <Loader2 className="h-2.5 w-2.5 animate-spin shrink-0" />
-              回填博主数据: {backfill.current} [{backfill.done}/{backfill.total}]
+              回填: {backfill.current} [{backfill.done}/{backfill.total}]
             </span>
           ) : pp && pp.status === "running" ? (
             <span className="flex items-center gap-1.5 text-primary truncate">
@@ -130,7 +105,7 @@ export function StatusBar() {
                 : `${allTasks.length} 个任务运行中`}
             </span>
           ) : (
-            <span className="text-muted-foreground/50">系统空闲</span>
+            <span className="text-muted-foreground/50">空闲</span>
           )}
           {throttle?.is_busy && throttle.current_keyword && !ss.isStreaming && !pp && (
             <span className="flex items-center gap-1 text-amber-400/70 shrink-0">
@@ -140,51 +115,26 @@ export function StatusBar() {
           )}
           {!throttle?.is_busy && throttle && throttle.remaining > 0 && !ss.isStreaming && !pp && (
             <span className="text-muted-foreground/40 shrink-0">
-              搜索冷却 {Math.ceil(throttle.remaining)}s
+              冷却 {Math.ceil(throttle.remaining)}s
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2 shrink-0">
-          {data && (
-            <div className="flex items-center gap-3 text-[10px] mr-3">
-              <div className="flex items-center gap-1">
-                <div className={cn("h-1.5 w-1.5 rounded-full", data.database?.status === 'ok' ? 'bg-green-400' : 'bg-red-400')} />
-                <span className="text-muted-foreground/60">PG</span>
-              </div>
-              <div className="flex items-center gap-1">
-                <div className={cn("h-1.5 w-1.5 rounded-full", queue?.status === 'ok' ? 'bg-green-400' : 'bg-red-400')} />
-                <span className="text-muted-foreground/60">队列</span>
-                {(queue?.pending ?? 0) > 0 && (
-                  <span className="text-[9px] text-muted-foreground/40">({queue?.pending ?? 0})</span>
-                )}
-              </div>
+        {data && (
+          <div className="flex items-center gap-3 text-[10px] shrink-0">
+            <div className="flex items-center gap-1">
+              <div className={cn("h-1.5 w-1.5 rounded-full", data.database?.status === 'ok' ? 'bg-green-400' : 'bg-red-400')} />
+              <span className="text-muted-foreground/60">PG</span>
             </div>
-          )}
-          {expanded
-            ? <ChevronDown className="h-3 w-3 text-muted-foreground/50" />
-            : <ChevronUp className="h-3 w-3 text-muted-foreground/50" />
-          }
-        </div>
+            <div className="flex items-center gap-1">
+              <div className={cn("h-1.5 w-1.5 rounded-full", queue?.status === 'ok' ? 'bg-green-400' : 'bg-red-400')} />
+              <span className="text-muted-foreground/60">队列</span>
+              {(queue?.pending ?? 0) > 0 && (
+                <span className="text-[9px] text-muted-foreground/40">({queue?.pending ?? 0})</span>
+              )}
+            </div>
+          </div>
+        )}
       </div>
-
-      {expanded && (
-        <div className="border-t border-border/30 px-4 py-1.5 space-y-1 max-h-32 overflow-y-auto">
-          {allTasks.length > 0 ? allTasks.map((task, i) => {
-            const Icon = TASK_ICONS[task.type] || Activity
-            return (
-              <div key={i} className="flex items-center gap-2 text-[11px]">
-                <Icon className="h-3 w-3 text-muted-foreground/60 shrink-0" />
-                <span className="text-muted-foreground/80 min-w-0 truncate flex-1">{task.detail}</span>
-                {task.elapsed_seconds > 0 && (
-                  <span className="text-muted-foreground/40 font-mono shrink-0">{formatElapsed(task.elapsed_seconds)}</span>
-                )}
-              </div>
-            )
-          }) : (
-            <div className="text-[11px] text-muted-foreground/40">无运行中的任务</div>
-          )}
-        </div>
-      )}
     </div>
   )
 }

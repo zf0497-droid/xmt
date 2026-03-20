@@ -20,16 +20,20 @@ interface IntentionConfig {
 
 export default function Settings() {
   const queryClient = useQueryClient()
-  // AI Providers (LLM + ASR + Video + Image unified)
+  // AI Providers (two-level: provider → models)
   const [providers, setProviders] = useState<any[]>([])
   const [editingProvider, setEditingProvider] = useState<any | null>(null)
   const [showAddProvider, setShowAddProvider] = useState(false)
-  const [newProvider, setNewProvider] = useState({ name: "", protocol: "openai", api_key: "", base_url: "", model: "", service_type: "llm" })
+  const [newProvider, setNewProvider] = useState({ name: "", protocol: "openai", api_key: "", base_url: "" })
   const [testingProvider, setTestingProvider] = useState<string | null>(null)
   const [testResults, setTestResults] = useState<Record<string, { success: boolean; response?: string; error?: string }>>({})
   const [visibleKeys, setVisibleKeys] = useState<Set<string>>(new Set())
   const [testingAdhoc, setTestingAdhoc] = useState(false)
   const [adhocTestResult, setAdhocTestResult] = useState<{ success: boolean; response?: string; error?: string } | null>(null)
+  const [expandedProviders, setExpandedProviders] = useState<Set<string>>(new Set())
+  const [addingModelTo, setAddingModelTo] = useState<string | null>(null)
+  const [newModel, setNewModel] = useState({ name: "", model: "", service_type: "llm" })
+  const [editingModel, setEditingModel] = useState<{ providerId: string; model: any } | null>(null)
   const [editingId, setEditingId] = useState<number | null>(null)
   const [editKeywords, setEditKeywords] = useState("")
   const [newIndustry, setNewIndustry] = useState("")
@@ -135,7 +139,7 @@ export default function Settings() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["settings"] })
       setShowAddProvider(false)
-      setNewProvider({ name: "", protocol: "openai", api_key: "", base_url: "", model: "", service_type: "llm" })
+      setNewProvider({ name: "", protocol: "openai", api_key: "", base_url: "" })
       toast.success("供应商已添加")
     },
     onError: (err: Error) => toast.error(err.message),
@@ -160,19 +164,52 @@ export default function Settings() {
     onError: (err: Error) => toast.error(err.message),
   })
 
+  const addModelMut = useMutation({
+    mutationFn: ({ providerId, data }: { providerId: string; data: typeof newModel }) =>
+      settingsApi.addModelToProvider(providerId, data),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["settings"] })
+      setAddingModelTo(null)
+      setNewModel({ name: "", model: "", service_type: "llm" })
+      toast.success("模型已添加")
+    },
+    onError: (err: Error) => toast.error(err.message),
+  })
 
-  const handleTestProvider = async (providerId: string) => {
-    setTestingProvider(providerId)
+  const updateModelMut = useMutation({
+    mutationFn: ({ providerId, modelId, data }: { providerId: string; modelId: string; data: any }) =>
+      settingsApi.updateModel(providerId, modelId, data),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["settings"] })
+      setEditingModel(null)
+      toast.success("模型已更新")
+    },
+    onError: (err: Error) => toast.error(err.message),
+  })
+
+  const deleteModelMut = useMutation({
+    mutationFn: ({ providerId, modelId }: { providerId: string; modelId: string }) =>
+      settingsApi.deleteModel(providerId, modelId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["settings"] })
+      toast.success("模型已删除")
+    },
+    onError: (err: Error) => toast.error(err.message),
+  })
+
+
+  const handleTestModel = async (modelId: string) => {
+    setTestingProvider(modelId)
     try {
-      const result = await settingsApi.testLlm(providerId)
-      setTestResults(prev => ({ ...prev, [providerId]: result }))
+      const result = await settingsApi.testLlm(modelId)
+      setTestResults(prev => ({ ...prev, [modelId]: result }))
       if (result.success) {
         toast.success(`测试成功: ${result.response?.slice(0, 50)}`)
       } else {
         toast.error(`测试失败: ${result.error}`)
       }
     } catch (err: any) {
-      setTestResults(prev => ({ ...prev, [providerId]: { success: false, error: err.message } }))
+      setTestResults(prev => ({ ...prev, [modelId]: { success: false, error: err.message } }))
       toast.error(err.message)
     } finally {
       setTestingProvider(null)
@@ -681,17 +718,16 @@ export default function Settings() {
       </Card>
 
 
-      {/* AI 服务配置（LLM + ASR 统一卡片） */}
+      {/* AI 服务配置（供应商→模型二级结构） */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
             <Brain className="h-5 w-5" />
             AI 服务配置
           </CardTitle>
-          <CardDescription>统一管理所有 AI 服务供应商（文字/语音/视频/图文）</CardDescription>
+          <CardDescription>供应商统一管理凭证，模型按需添加</CardDescription>
         </CardHeader>
         <CardContent className="space-y-5">
-          {/* ── AI 供应商列表 ── */}
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <label className="text-sm font-medium">AI 供应商</label>
@@ -714,27 +750,12 @@ export default function Settings() {
                   <div>
                     <label className="text-xs text-muted-foreground">名称</label>
                     <Input
-                      placeholder="如: GPT-4o / DashScope ASR"
+                      placeholder="如: OpenRouter / 阿里云"
                       value={newProvider.name}
                       onChange={(e) => setNewProvider({ ...newProvider, name: e.target.value })}
                       className="mt-0.5"
                     />
                   </div>
-                  <div>
-                    <label className="text-xs text-muted-foreground">服务类型</label>
-                    <select
-                      value={newProvider.service_type}
-                      onChange={(e) => setNewProvider({ ...newProvider, service_type: e.target.value })}
-                      className="w-full mt-0.5 h-9 px-3 rounded-md border bg-card text-sm focus:outline-none"
-                    >
-                      <option value="llm">文字 (LLM)</option>
-                      <option value="asr">语音 (ASR)</option>
-                      <option value="video">视频</option>
-                      <option value="image">图文</option>
-                    </select>
-                  </div>
-                </div>
-                <div className="grid grid-cols-2 gap-2">
                   <div>
                     <label className="text-xs text-muted-foreground">协议</label>
                     <select
@@ -745,15 +766,6 @@ export default function Settings() {
                       <option value="openai">OpenAI 兼容</option>
                       <option value="anthropic">Anthropic 原生</option>
                     </select>
-                  </div>
-                  <div>
-                    <label className="text-xs text-muted-foreground">模型</label>
-                    <Input
-                      placeholder={newProvider.service_type === "asr" ? "fun-asr-realtime" : newProvider.protocol === "anthropic" ? "claude-sonnet-4-20250514" : "gpt-4o"}
-                      value={newProvider.model}
-                      onChange={(e) => setNewProvider({ ...newProvider, model: e.target.value })}
-                      className="mt-0.5"
-                    />
                   </div>
                 </div>
                 <div>
@@ -768,9 +780,6 @@ export default function Settings() {
                     <Button size="icon" variant="ghost" className="h-9 w-9 shrink-0" onClick={() => toggleKeyVisibility("new")}>
                       {visibleKeys.has("new") ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                     </Button>
-                    <Button size="icon" variant="ghost" className="h-9 w-9 shrink-0" onClick={() => copyToClipboard(newProvider.api_key)} disabled={!newProvider.api_key}>
-                      <Copy className="h-3.5 w-3.5" />
-                    </Button>
                   </div>
                 </div>
                 <div>
@@ -779,7 +788,7 @@ export default function Settings() {
                     {newProvider.protocol === "anthropic" ? "（留空则使用 api.anthropic.com）" : "（留空使用默认地址）"}
                   </label>
                   <Input
-                    placeholder={newProvider.service_type === "asr" ? "https://dashscope.aliyuncs.com/compatible-mode/v1" : newProvider.protocol === "anthropic" ? "https://api.anthropic.com" : "https://openrouter.ai/api/v1"}
+                    placeholder={newProvider.protocol === "anthropic" ? "https://api.anthropic.com" : "https://openrouter.ai/api/v1"}
                     value={newProvider.base_url}
                     onChange={(e) => setNewProvider({ ...newProvider, base_url: e.target.value })}
                     className="mt-0.5"
@@ -789,8 +798,8 @@ export default function Settings() {
                   <Button
                     size="sm"
                     onClick={() => {
-                      if (!newProvider.name.trim() || !newProvider.api_key.trim() || !newProvider.model.trim()) {
-                        toast.error("请填写名称、API Key 和模型")
+                      if (!newProvider.name.trim() || !newProvider.api_key.trim()) {
+                        toast.error("请填写名称和 API Key")
                         return
                       }
                       addProviderMut.mutate(newProvider)
@@ -800,35 +809,24 @@ export default function Settings() {
                     {addProviderMut.isPending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Plus className="h-3 w-3 mr-1" />}
                     添加
                   </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => handleTestAdhoc({ protocol: newProvider.protocol, api_key: newProvider.api_key, base_url: newProvider.base_url, model: newProvider.model, service_type: newProvider.service_type })}
-                    disabled={testingAdhoc || !newProvider.api_key || !newProvider.model}
-                  >
-                    {testingAdhoc ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Zap className="h-3 w-3 mr-1" />}
-                    测试
-                  </Button>
-                  <Button size="sm" variant="ghost" onClick={() => { setShowAddProvider(false); setAdhocTestResult(null) }}>
+                  <Button size="sm" variant="ghost" onClick={() => setShowAddProvider(false)}>
                     取消
                   </Button>
                 </div>
-                {adhocTestResult && (
-                  <div className={cn("p-2 rounded text-xs", adhocTestResult.success ? "bg-green-500/10 text-green-600" : "bg-red-500/10 text-red-600")}>
-                    {adhocTestResult.success ? `测试成功: ${adhocTestResult.response?.slice(0, 80)}` : `测试失败: ${adhocTestResult.error}`}
-                  </div>
-                )}
               </div>
             )}
 
             {/* 供应商列表 */}
             <div className="space-y-2">
-              {providers.map((p: any) => (
-                <div key={p.id} className="p-3 border rounded-lg hover:bg-accent/30 transition-colors">
+              {providers.map((p: any) => {
+                const isExpanded = expandedProviders.has(p.id)
+                const models: any[] = p.models || []
+                return (
+                <div key={p.id} className="border rounded-lg overflow-hidden">
                   {editingProvider?.id === p.id ? (
-                    /* 编辑模式 */
-                    <div className="space-y-2">
-                      <div className="grid grid-cols-3 gap-2">
+                    /* 编辑供应商 */
+                    <div className="p-3 space-y-2 bg-muted/30">
+                      <div className="grid grid-cols-2 gap-2">
                         <div>
                           <label className="text-xs text-muted-foreground">名称</label>
                           <Input
@@ -836,19 +834,6 @@ export default function Settings() {
                             onChange={(e) => setEditingProvider({ ...editingProvider, name: e.target.value })}
                             className="mt-0.5"
                           />
-                        </div>
-                        <div>
-                          <label className="text-xs text-muted-foreground">服务类型</label>
-                          <select
-                            value={editingProvider.service_type || "llm"}
-                            onChange={(e) => setEditingProvider({ ...editingProvider, service_type: e.target.value })}
-                            className="w-full mt-0.5 h-9 px-3 rounded-md border bg-card text-sm focus:outline-none"
-                          >
-                            <option value="llm">文字 (LLM)</option>
-                            <option value="asr">语音 (ASR)</option>
-                            <option value="video">视频</option>
-                            <option value="image">图文</option>
-                          </select>
                         </div>
                         <div>
                           <label className="text-xs text-muted-foreground">协议</label>
@@ -862,38 +847,26 @@ export default function Settings() {
                           </select>
                         </div>
                       </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <div>
-                          <label className="text-xs text-muted-foreground">模型</label>
+                      <div>
+                        <label className="text-xs text-muted-foreground">API Key</label>
+                        <div className="flex gap-1 mt-0.5">
                           <Input
-                            value={editingProvider.model}
-                            onChange={(e) => setEditingProvider({ ...editingProvider, model: e.target.value })}
-                            className="mt-0.5"
+                            type={visibleKeys.has(p.id) ? "text" : "password"}
+                            value={editingProvider._newApiKey ?? ""}
+                            onChange={(e) => setEditingProvider({ ...editingProvider, _newApiKey: e.target.value })}
+                            placeholder="留空则不修改"
                           />
-                        </div>
-                        <div>
-                          <label className="text-xs text-muted-foreground">API Key（留空不修改）</label>
-                          <div className="flex gap-1 mt-0.5">
-                            <Input
-                              type={visibleKeys.has(`edit-${p.id}`) ? "text" : "password"}
-                              placeholder="留空保持不变"
-                              value={editingProvider._newApiKey || ""}
-                              onChange={(e) => setEditingProvider({ ...editingProvider, _newApiKey: e.target.value })}
-                            />
-                            <Button size="icon" variant="ghost" className="h-9 w-9 shrink-0" onClick={() => toggleKeyVisibility(`edit-${p.id}`)}>
-                              {visibleKeys.has(`edit-${p.id}`) ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                            </Button>
-                            <Button size="icon" variant="ghost" className="h-9 w-9 shrink-0" onClick={() => copyToClipboard(editingProvider._newApiKey || "")} disabled={!editingProvider._newApiKey}>
-                              <Copy className="h-3.5 w-3.5" />
-                            </Button>
-                          </div>
+                          <Button size="icon" variant="ghost" className="h-9 w-9 shrink-0" onClick={() => toggleKeyVisibility(p.id)}>
+                            {visibleKeys.has(p.id) ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                          </Button>
                         </div>
                       </div>
                       <div>
                         <label className="text-xs text-muted-foreground">Base URL</label>
                         <Input
-                          value={editingProvider.base_url}
+                          value={editingProvider.base_url || ""}
                           onChange={(e) => setEditingProvider({ ...editingProvider, base_url: e.target.value })}
+                          placeholder="留空使用默认地址"
                           className="mt-0.5"
                         />
                       </div>
@@ -904,28 +877,14 @@ export default function Settings() {
                             const updates: any = {
                               name: editingProvider.name,
                               protocol: editingProvider.protocol,
-                              model: editingProvider.model,
                               base_url: editingProvider.base_url,
-                              service_type: editingProvider.service_type || "llm",
                             }
-                            if (editingProvider._newApiKey) {
-                              updates.api_key = editingProvider._newApiKey
-                            }
+                            if (editingProvider._newApiKey) updates.api_key = editingProvider._newApiKey
                             updateProviderMut.mutate({ id: p.id, data: updates })
                           }}
-                          disabled={updateProviderMut.isPending}
                         >
                           <Save className="h-3 w-3 mr-1" />
                           保存
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => handleTestProvider(p.id)}
-                          disabled={testingProvider === p.id}
-                        >
-                          {testingProvider === p.id ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Zap className="h-3 w-3 mr-1" />}
-                          测试
                         </Button>
                         <Button size="sm" variant="ghost" onClick={() => setEditingProvider(null)}>
                           取消
@@ -933,80 +892,222 @@ export default function Settings() {
                       </div>
                     </div>
                   ) : (
-                    /* 显示模式 */
-                    <div>
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <span className="font-medium text-sm">{p.name || p.id}</span>
-                          <Badge variant="outline" className="text-xs">
-                            {{ llm: "文字", asr: "语音", video: "视频", image: "图文" }[p.service_type as string] || "文字"}
-                          </Badge>
-                          <Badge variant="outline" className="text-xs">
-                            {p.protocol === "anthropic" ? "Anthropic" : "OpenAI"}
-                          </Badge>
-                          {p.api_key_set && (
-                            <Badge variant="secondary" className="text-xs">
-                              <Check className="h-3 w-3 mr-0.5" />
-                              已配置
-                            </Badge>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="h-7 text-xs"
-                            onClick={() => handleTestProvider(p.id)}
-                            disabled={testingProvider === p.id}
-                          >
-                            {testingProvider === p.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Zap className="h-3 w-3" />}
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => setEditingProvider({ ...p, _newApiKey: p.api_key || "" })}
-                          >
-                            <Edit2 className="h-3 w-3" />
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="text-destructive"
-                            onClick={() => deleteProviderMut.mutate(p.id)}
-                          >
-                            <Trash2 className="h-3 w-3" />
-                          </Button>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-3 text-xs text-muted-foreground mt-1">
-                        <span>模型: {p.model}</span>
-                        {p.base_url && <span>URL: {p.base_url}</span>}
+                    /* 供应商头部 — 可折叠 */
+                    <div
+                      className="p-3 flex items-center justify-between cursor-pointer hover:bg-accent/30 transition-colors"
+                      onClick={() => setExpandedProviders(prev => {
+                        const next = new Set(prev)
+                        if (next.has(p.id)) next.delete(p.id)
+                        else next.add(p.id)
+                        return next
+                      })}
+                    >
+                      <div className="flex items-center gap-2">
+                        {isExpanded ? <ChevronDown className="h-4 w-4 text-muted-foreground" /> : <ChevronRight className="h-4 w-4 text-muted-foreground" />}
+                        <span className="font-medium text-sm">{p.name || "未命名"}</span>
+                        <Badge variant="outline" className="text-xs">
+                          {p.protocol === "anthropic" ? "Anthropic" : "OpenAI"}
+                        </Badge>
+                        <span className="text-xs text-muted-foreground">{models.length} 个模型</span>
                         {p.api_key_masked && (
-                          <span className="inline-flex items-center gap-1">
-                            Key: {p.api_key_masked}
-                            <button className="hover:text-foreground" onClick={() => copyToClipboard(p.api_key_masked)} title="复制脱敏 Key">
-                              <Copy className="h-3 w-3" />
-                            </button>
-                          </span>
+                          <span className="text-xs text-muted-foreground">Key: {p.api_key_masked}</span>
                         )}
                       </div>
-                      {testResults[p.id] && (
-                        <div className={cn(
-                          "mt-2 p-2 rounded text-xs",
-                          testResults[p.id].success
-                            ? "bg-green-50 text-green-700 dark:bg-green-950 dark:text-green-300"
-                            : "bg-red-50 text-red-700 dark:bg-red-950 dark:text-red-300"
-                        )}>
-                          {testResults[p.id].success
-                            ? `测试成功: ${testResults[p.id].response?.slice(0, 80)}`
-                            : `测试失败: ${testResults[p.id].error}`
-                          }
+                      <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setEditingProvider({ ...p, _newApiKey: "" })}
+                        >
+                          <Edit2 className="h-3 w-3" />
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="text-destructive"
+                          onClick={() => {
+                            if (models.length > 0 && !confirm(`该供应商下有 ${models.length} 个模型，确认删除？`)) return
+                            deleteProviderMut.mutate(p.id)
+                          }}
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 展开后：模型列表 */}
+                  {isExpanded && !editingProvider?.id && (
+                    <div className="border-t px-3 pb-3 space-y-2">
+                      {models.map((m: any) => (
+                        <div key={m.id} className="mt-2">
+                          {editingModel?.model?.id === m.id ? (
+                            /* 编辑模型 */
+                            <div className="p-2 border rounded bg-muted/30 space-y-2">
+                              <div className="grid grid-cols-3 gap-2">
+                                <div>
+                                  <label className="text-xs text-muted-foreground">显示名称</label>
+                                  <Input
+                                    value={editingModel.model.name}
+                                    onChange={(e) => setEditingModel({ ...editingModel, model: { ...editingModel.model, name: e.target.value } })}
+                                    className="mt-0.5 h-8 text-sm"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="text-xs text-muted-foreground">模型标识</label>
+                                  <Input
+                                    value={editingModel.model.model}
+                                    onChange={(e) => setEditingModel({ ...editingModel, model: { ...editingModel.model, model: e.target.value } })}
+                                    className="mt-0.5 h-8 text-sm"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="text-xs text-muted-foreground">类型</label>
+                                  <select
+                                    value={editingModel.model.service_type || "llm"}
+                                    onChange={(e) => setEditingModel({ ...editingModel, model: { ...editingModel.model, service_type: e.target.value } })}
+                                    className="w-full mt-0.5 h-8 px-2 rounded-md border bg-card text-sm focus:outline-none"
+                                  >
+                                    <option value="llm">LLM</option>
+                                    <option value="asr">ASR</option>
+                                    <option value="video">视频</option>
+                                    <option value="image">图文</option>
+                                  </select>
+                                </div>
+                              </div>
+                              <div className="flex gap-2">
+                                <Button size="sm" onClick={() => {
+                                  updateModelMut.mutate({
+                                    providerId: editingModel.providerId,
+                                    modelId: m.id,
+                                    data: { name: editingModel.model.name, model: editingModel.model.model, service_type: editingModel.model.service_type },
+                                  })
+                                }}>
+                                  <Save className="h-3 w-3 mr-1" /> 保存
+                                </Button>
+                                <Button size="sm" variant="ghost" onClick={() => setEditingModel(null)}>取消</Button>
+                              </div>
+                            </div>
+                          ) : (
+                            /* 模型行 */
+                            <div className="flex items-center justify-between p-2 rounded hover:bg-accent/20 transition-colors">
+                              <div className="flex items-center gap-2">
+                                <Bot className="h-3.5 w-3.5 text-muted-foreground" />
+                                <span className="text-sm font-medium">{m.name || m.model}</span>
+                                <span className="text-xs text-muted-foreground">{m.model}</span>
+                                <Badge variant="secondary" className="text-xs">{m.service_type || "llm"}</Badge>
+                              </div>
+                              <div className="flex items-center gap-1">
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-7 text-xs"
+                                  onClick={() => handleTestModel(m.id)}
+                                  disabled={testingProvider === m.id}
+                                >
+                                  {testingProvider === m.id ? <Loader2 className="h-3 w-3 animate-spin" /> : <Zap className="h-3 w-3" />}
+                                </Button>
+                                <Button size="sm" variant="ghost" onClick={() => setEditingModel({ providerId: p.id, model: { ...m } })}>
+                                  <Edit2 className="h-3 w-3" />
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="text-destructive"
+                                  onClick={() => deleteModelMut.mutate({ providerId: p.id, modelId: m.id })}
+                                >
+                                  <Trash2 className="h-3 w-3" />
+                                </Button>
+                              </div>
+                            </div>
+                          )}
+                          {testResults[m.id] && (
+                            <div className={cn(
+                              "mt-1 mx-2 p-2 rounded text-xs",
+                              testResults[m.id].success
+                                ? "bg-green-50 text-green-700 dark:bg-green-950 dark:text-green-300"
+                                : "bg-red-50 text-red-700 dark:bg-red-950 dark:text-red-300"
+                            )}>
+                              {testResults[m.id].success
+                                ? `测试成功: ${testResults[m.id].response?.slice(0, 80)}`
+                                : `测试失败: ${testResults[m.id].error}`
+                              }
+                            </div>
+                          )}
                         </div>
+                      ))}
+
+                      {/* 添加模型表单 */}
+                      {addingModelTo === p.id ? (
+                        <div className="mt-2 p-2 border rounded bg-muted/30 space-y-2">
+                          <p className="text-xs font-medium">添加模型</p>
+                          <div className="grid grid-cols-3 gap-2">
+                            <div>
+                              <label className="text-xs text-muted-foreground">显示名称</label>
+                              <Input
+                                placeholder="如: Claude Sonnet 4"
+                                value={newModel.name}
+                                onChange={(e) => setNewModel({ ...newModel, name: e.target.value })}
+                                className="mt-0.5 h-8 text-sm"
+                              />
+                            </div>
+                            <div>
+                              <label className="text-xs text-muted-foreground">模型标识</label>
+                              <Input
+                                placeholder="如: anthropic/claude-sonnet-4"
+                                value={newModel.model}
+                                onChange={(e) => setNewModel({ ...newModel, model: e.target.value })}
+                                className="mt-0.5 h-8 text-sm"
+                              />
+                            </div>
+                            <div>
+                              <label className="text-xs text-muted-foreground">类型</label>
+                              <select
+                                value={newModel.service_type}
+                                onChange={(e) => setNewModel({ ...newModel, service_type: e.target.value })}
+                                className="w-full mt-0.5 h-8 px-2 rounded-md border bg-card text-sm focus:outline-none"
+                              >
+                                <option value="llm">LLM</option>
+                                <option value="asr">ASR</option>
+                                <option value="video">视频</option>
+                                <option value="image">图文</option>
+                              </select>
+                            </div>
+                          </div>
+                          <div className="flex gap-2">
+                            <Button
+                              size="sm"
+                              onClick={() => {
+                                if (!newModel.name.trim() || !newModel.model.trim()) {
+                                  toast.error("请填写名称和模型标识")
+                                  return
+                                }
+                                addModelMut.mutate({ providerId: p.id, data: newModel })
+                              }}
+                              disabled={addModelMut.isPending}
+                            >
+                              {addModelMut.isPending ? <Loader2 className="h-3 w-3 mr-1 animate-spin" /> : <Plus className="h-3 w-3 mr-1" />}
+                              添加
+                            </Button>
+                            <Button size="sm" variant="ghost" onClick={() => setAddingModelTo(null)}>取消</Button>
+                          </div>
+                        </div>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="mt-2 h-7 text-xs"
+                          onClick={() => { setAddingModelTo(p.id); setNewModel({ name: "", model: "", service_type: "llm" }) }}
+                        >
+                          <Plus className="h-3 w-3 mr-1" />
+                          添加模型
+                        </Button>
                       )}
                     </div>
                   )}
                 </div>
-              ))}
+                )
+              })}
               {providers.length === 0 && (
                 <div className="text-center text-muted-foreground py-4 text-sm">
                   暂无供应商配置，请点击"添加供应商"

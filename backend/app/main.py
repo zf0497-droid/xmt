@@ -79,12 +79,26 @@ async def lifespan(app: FastAPI):
     await create_tables()
     logger.info("Database tables created")
 
-    # 初始化内置提示词模块
-    from app.services.prompt_module_service import seed_builtin_modules
+    # 初始化内置提示词
+    from app.services.template_service import seed_builtin_templates
     async with AsyncSessionLocal() as db:
-        await seed_builtin_modules(db)
+        await seed_builtin_templates(db)
         await db.commit()
-    logger.info("Builtin prompt modules seeded")
+    logger.info("Builtin prompts seeded")
+
+    # 初始化内置文案分类
+    from app.services.content_library_service import seed_builtin_categories
+    async with AsyncSessionLocal() as db:
+        await seed_builtin_categories(db)
+        await db.commit()
+    logger.info("Builtin content categories seeded")
+
+    # 初始化企业画像默认字段
+    from app.services.company_profile_service import seed_default_fields
+    async with AsyncSessionLocal() as db:
+        await seed_default_fields(db)
+        await db.commit()
+    logger.info("Company profile default fields seeded")
 
     # Clean up stale running tasks from previous crash/restart
     # 重置为 pending 而不是 failed，让 worker 可以重新执行

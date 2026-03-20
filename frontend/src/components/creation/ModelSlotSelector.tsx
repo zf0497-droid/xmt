@@ -2,6 +2,12 @@ import { useQuery } from "@tanstack/react-query"
 import { creationApi } from "@/lib/api"
 import { Cpu } from "lucide-react"
 
+interface ModelGroup {
+  provider_id: string
+  provider_name: string
+  models: { slot: string; label: string; model: string; protocol: string }[]
+}
+
 interface ModelSlotSelectorProps {
   value: string
   onChange: (value: string) => void
@@ -9,20 +15,16 @@ interface ModelSlotSelectorProps {
 }
 
 export function ModelSlotSelector({ value, onChange, className = "" }: ModelSlotSelectorProps) {
-  const { data: models } = useQuery({
+  const { data: groups } = useQuery({
     queryKey: ["creation-models"],
     queryFn: creationApi.getModels,
   })
 
-  // 后端返回 {slot, label, model}[]，fallback 到默认列表
-  const slots: { slot: string; label: string }[] = Array.isArray(models) && models.length > 0
-    ? models
-    : [
-      { slot: "default", label: "默认模型" },
-      { slot: "fast", label: "快速模型" },
-      { slot: "standard", label: "标准模型" },
-      { slot: "advanced", label: "高级模型" },
-    ]
+  const modelGroups: ModelGroup[] = Array.isArray(groups) && groups.length > 0 && groups[0]?.models
+    ? groups
+    : []
+
+  const hasModels = modelGroups.some(g => g.models.length > 0)
 
   return (
     <div className={`flex items-center gap-2 ${className}`}>
@@ -32,11 +34,19 @@ export function ModelSlotSelector({ value, onChange, className = "" }: ModelSlot
         onChange={(e) => onChange(e.target.value)}
         className="h-8 px-2 rounded-md border bg-card text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
       >
-        {slots.map((s) => (
-          <option key={s.slot} value={s.slot}>
-            {s.label}
-          </option>
-        ))}
+        {hasModels ? (
+          modelGroups.map((g) => (
+            <optgroup key={g.provider_id} label={g.provider_name}>
+              {g.models.map((m) => (
+                <option key={m.slot} value={m.slot}>
+                  {m.label}
+                </option>
+              ))}
+            </optgroup>
+          ))
+        ) : (
+          <option value="default">默认模型</option>
+        )}
       </select>
     </div>
   )

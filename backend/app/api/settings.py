@@ -10,6 +10,7 @@ from app.config import (
     settings, get_cookie, set_cookie, save_persisted_settings,
     get_llm_providers, get_llm_provider, add_llm_provider,
     update_llm_provider, delete_llm_provider,
+    get_model_by_id, add_model_to_provider, update_model, delete_model,
 )
 
 router = APIRouter(prefix="/api", tags=["settings"])
@@ -58,7 +59,7 @@ async def get_settings():
     from app.services.pipeline_service import get_auto_config
     auto_config = get_auto_config()
 
-    # Mask API keys for display
+    # Mask API keys for display (two-level structure)
     providers = get_llm_providers()
     providers_masked = []
     for p in providers:
@@ -156,8 +157,6 @@ class LLMProviderCreate(BaseModel):
     protocol: str = "openai"  # "openai" or "anthropic"
     api_key: str
     base_url: str = ""
-    model: str
-    service_type: str = "llm"  # "llm" / "asr" / "video" / "image"
 
 
 class LLMProviderUpdate(BaseModel):
@@ -165,14 +164,24 @@ class LLMProviderUpdate(BaseModel):
     protocol: Optional[str] = None
     api_key: Optional[str] = None
     base_url: Optional[str] = None
+    new_id: Optional[str] = None
+
+
+class ModelCreate(BaseModel):
+    name: str
+    model: str
+    service_type: str = "llm"
+
+
+class ModelUpdate(BaseModel):
+    name: Optional[str] = None
     model: Optional[str] = None
     service_type: Optional[str] = None
-    new_id: Optional[str] = None
 
 
 @router.get("/settings/llm-providers")
 async def list_llm_providers():
-    """获取所有LLM供应商配置（API Key脱敏）。"""
+    """获取所有LLM供应商配置（API Key脱敏，二级结构）。"""
     providers = get_llm_providers()
     result = []
     for p in providers:
@@ -180,6 +189,7 @@ async def list_llm_providers():
         key = pm.get("api_key", "")
         pm["api_key_set"] = bool(key)
         pm["api_key_masked"] = (key[:6] + "..." + key[-4:]) if len(key) > 10 else ("***" if key else "")
+        del pm["api_key"]
         result.append(pm)
     return result
 
@@ -221,15 +231,47 @@ async def delete_llm_provider_endpoint(provider_id: str):
     return {"ok": True}
 
 
+# ── Model-level CRUD (nested under provider) ──
+
+@router.post("/settings/llm-providers/{provider_id}/models")
+async def add_model_endpoint(provider_id: str, body: ModelCreate):
+    """给供应商添加模型。"""
+    try:
+        entry = add_model_to_provider(provider_id, body.model_dump())
+        return entry
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.put("/settings/llm-providers/{provider_id}/models/{model_id}")
+async def update_model_endpoint(provider_id: str, model_id: str, body: ModelUpdate):
+    """更新模型。"""
+    updates = {k: v for k, v in body.model_dump().items() if v is not None}
+    if not updates:
+        raise HTTPException(status_code=400, detail="没有要更新的字段")
+    result = update_model(provider_id, model_id, updates)
+    if not result:
+        raise HTTPException(status_code=404, detail="模型不存在")
+    return result
+
+
+@router.delete("/settings/llm-providers/{provider_id}/models/{model_id}")
+async def delete_model_endpoint(provider_id: str, model_id: str):
+    """删除模型。"""
+    ok = delete_model(provider_id, model_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="模型不存在")
+    return {"ok": True}
+
+
 @router.post("/settings/test-llm")
-async def test_llm_connection(provider_id: str = "default"):
-    """测试已保存的LLM连接。"""
+async def test_llm_connection(model_id: str = "default"):
+    """测试已保存的LLM连接（按 model_id 查找）。"""
     from app.services.llm_streaming_service import call_llm_oneshot, resolve_model_config
-    config = resolve_model_config(provider_id)
+    config = resolve_model_config(model_id)
     if not config.get("api_key"):
         return {"success": False, "error": "未配置 API Key"}
 
-    # ASR类型不走聊天测试
     if config.get("service_type") == "asr":
         return {
             "success": True,
@@ -242,7 +284,7 @@ async def test_llm_connection(provider_id: str = "default"):
         result = await call_llm_oneshot(
             system_prompt="你是一个测试助手。",
             user_prompt="请用一句话回答：你好",
-            slot=provider_id,
+            slot=model_id,
             temperature=0.3,
             max_tokens=100,
         )

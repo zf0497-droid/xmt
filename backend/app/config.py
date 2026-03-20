@@ -41,10 +41,10 @@ class Settings(BaseSettings):
     # Download
     download_dir: str = "./data/downloads"
 
-    # LLM — Dynamic providers list (stored in settings.json as llm_providers)
-    # Each provider: {id, name, protocol, api_key, base_url, model, service_type}
+    # LLM — Two-level providers structure (stored in settings.json as llm_providers)
+    # Each provider: {id, name, protocol, api_key, base_url, models: [{id, name, model, service_type}]}
     # protocol: "openai" (OpenAI-compatible) or "anthropic" (native Anthropic HTTP)
-    # service_type: "llm" / "asr" / "video" / "image" (default: "llm")
+    # model.service_type: "llm" / "asr" / "video" / "image" (default: "llm")
     # Backward compat: old llm_api_key/llm_base_url/llm_model kept for migration only
     llm_api_key: str = ""
     llm_base_url: str = "https://openrouter.ai/api/v1"
@@ -216,28 +216,33 @@ def load_persisted_settings() -> None:
                 settings.asr_model = data["asr_model"]
             if "asr_base_url" in data:
                 settings.asr_base_url = data["asr_base_url"]
-            # LLM providers (new dynamic list)
+            # LLM providers (two-level: provider → models)
             if "llm_providers" in data and isinstance(data["llm_providers"], list):
-                _llm_providers = data["llm_providers"]
-                # Ensure all providers have service_type field
-                for p in _llm_providers:
-                    if "service_type" not in p:
-                        p["service_type"] = "llm"
-                # Migrate standalone ASR fields into providers list if no ASR provider exists
-                has_asr = any(p.get("service_type") == "asr" for p in _llm_providers)
-                if not has_asr and data.get("asr_api_key") and data.get("asr_model"):
-                    _llm_providers.append({
-                        "id": "asr-default",
-                        "name": "语音识别",
-                        "protocol": "openai",
-                        "api_key": data["asr_api_key"],
-                        "base_url": data.get("asr_base_url", ""),
-                        "model": data["asr_model"],
-                        "service_type": "asr",
-                    })
+                raw = data["llm_providers"]
+                if raw and "models" in raw[0]:
+                    # Already new two-level format
+                    _llm_providers = raw
+                else:
+                    # Old flat format → migrate to two-level
+                    # Ensure all have service_type
+                    for p in raw:
+                        if "service_type" not in p:
+                            p["service_type"] = "llm"
+                    # Migrate standalone ASR fields
+                    has_asr = any(p.get("service_type") == "asr" for p in raw)
+                    if not has_asr and data.get("asr_api_key") and data.get("asr_model"):
+                        raw.append({
+                            "id": "asr-default", "name": "语音识别", "protocol": "openai",
+                            "api_key": data["asr_api_key"], "base_url": data.get("asr_base_url", ""),
+                            "model": data["asr_model"], "service_type": "asr",
+                        })
+                    _llm_providers = _migrate_flat_to_nested(raw)
+                    save_persisted_settings()
             else:
-                # Migrate from legacy fixed slots
-                _llm_providers = _migrate_legacy_llm_to_providers(data)
+                # Migrate from legacy fixed slots → flat → nested
+                flat = _migrate_legacy_llm_to_providers(data)
+                _llm_providers = _migrate_flat_to_nested(flat)
+                save_persisted_settings()
             # Keep legacy fields for backward compat
             if "llm_api_key" in data:
                 settings.llm_api_key = data["llm_api_key"]
@@ -466,18 +471,18 @@ def save_persisted_settings() -> None:
         logger.warning(f"Failed to save persisted settings: {e}")
 
 
-# ── LLM Providers (dynamic list) ──
+# ── LLM Providers (two-level: provider → models) ──
 
 _llm_providers: list[dict] = []
 
 
 def get_llm_providers() -> list[dict]:
-    """获取所有LLM供应商配置。"""
+    """获取所有供应商配置（含 models 子列表）。"""
     return list(_llm_providers)
 
 
 def get_llm_provider(provider_id: str) -> Optional[dict]:
-    """按ID获取单个供应商。"""
+    """按供应商ID获取。"""
     for p in _llm_providers:
         if p["id"] == provider_id:
             return dict(p)
@@ -485,17 +490,13 @@ def get_llm_provider(provider_id: str) -> Optional[dict]:
 
 
 def add_llm_provider(provider: dict) -> dict:
-    """添加供应商，返回添加后的配置。ID 自动生成。"""
-    required = {"name", "protocol", "api_key", "model"}
+    """添加供应商（不含 model），返回添加后的配置。"""
+    required = {"name", "protocol", "api_key"}
     for k in required:
         if not provider.get(k):
             raise ValueError(f"缺少必填字段: {k}")
     if provider["protocol"] not in ("openai", "anthropic"):
         raise ValueError("protocol 必须是 openai 或 anthropic")
-    service_type = provider.get("service_type", "llm")
-    if service_type not in ("llm", "asr", "video", "image"):
-        raise ValueError("service_type 必须是 llm/asr/video/image")
-    # 自动生成ID：如果没提供或已存在，使用 uuid 短码
     provided_id = provider.get("id", "").strip()
     if not provided_id or any(p["id"] == provided_id for p in _llm_providers):
         provided_id = uuid.uuid4().hex[:8]
@@ -505,37 +506,33 @@ def add_llm_provider(provider: dict) -> dict:
         "protocol": provider["protocol"],
         "api_key": provider["api_key"],
         "base_url": provider.get("base_url", ""),
-        "model": provider["model"],
-        "service_type": service_type,
+        "models": [],
     }
     _llm_providers.append(entry)
-    _sync_asr_from_providers()
     save_persisted_settings()
     return entry
 
 
 def update_llm_provider(provider_id: str, updates: dict) -> Optional[dict]:
-    """更新供应商，返回更新后的配置。"""
+    """更新供应商凭证信息。"""
     for p in _llm_providers:
         if p["id"] == provider_id:
-            for k in ("name", "protocol", "api_key", "base_url", "model", "service_type"):
+            for k in ("name", "protocol", "api_key", "base_url"):
                 if k in updates:
                     p[k] = updates[k]
-            # 允许更新 id（重命名）
             if "new_id" in updates and updates["new_id"] != provider_id:
                 new_id = updates["new_id"]
                 for other in _llm_providers:
                     if other["id"] == new_id and other is not p:
                         raise ValueError(f"ID '{new_id}' 已存在")
                 p["id"] = new_id
-            _sync_asr_from_providers()
             save_persisted_settings()
             return dict(p)
     return None
 
 
 def delete_llm_provider(provider_id: str) -> bool:
-    """删除供应商。"""
+    """删除供应商（含其下所有模型）。"""
     global _llm_providers
     before = len(_llm_providers)
     _llm_providers = [p for p in _llm_providers if p["id"] != provider_id]
@@ -546,22 +543,116 @@ def delete_llm_provider(provider_id: str) -> bool:
     return False
 
 
+def get_model_by_id(model_id: str) -> Optional[dict]:
+    """遍历所有供应商找 model，返回合并后的 dict（给 resolve_model_config 用）。
+    返回: {id, name, protocol, api_key, base_url, model, service_type}
+    """
+    for p in _llm_providers:
+        for m in p.get("models", []):
+            if m["id"] == model_id:
+                return {
+                    "id": m["id"],
+                    "name": m.get("name", m["model"]),
+                    "protocol": p["protocol"],
+                    "api_key": p["api_key"],
+                    "base_url": p.get("base_url", ""),
+                    "model": m["model"],
+                    "service_type": m.get("service_type", "llm"),
+                }
+    return None
+
+
+def add_model_to_provider(provider_id: str, model: dict) -> dict:
+    """给供应商添加模型，自动生成 model id。"""
+    for p in _llm_providers:
+        if p["id"] == provider_id:
+            if not model.get("model"):
+                raise ValueError("缺少必填字段: model")
+            model_id = model.get("id", "").strip()
+            if not model_id:
+                model_id = uuid.uuid4().hex[:8]
+            entry = {
+                "id": model_id,
+                "name": model.get("name", model["model"]),
+                "model": model["model"],
+                "service_type": model.get("service_type", "llm"),
+            }
+            if "models" not in p:
+                p["models"] = []
+            p["models"].append(entry)
+            _sync_asr_from_providers()
+            save_persisted_settings()
+            return entry
+    raise ValueError("供应商不存在")
+
+
+def update_model(provider_id: str, model_id: str, updates: dict) -> Optional[dict]:
+    """更新模型。"""
+    for p in _llm_providers:
+        if p["id"] == provider_id:
+            for m in p.get("models", []):
+                if m["id"] == model_id:
+                    for k in ("name", "model", "service_type"):
+                        if k in updates:
+                            m[k] = updates[k]
+                    _sync_asr_from_providers()
+                    save_persisted_settings()
+                    return dict(m)
+    return None
+
+
+def delete_model(provider_id: str, model_id: str) -> bool:
+    """删除模型。"""
+    for p in _llm_providers:
+        if p["id"] == provider_id:
+            before = len(p.get("models", []))
+            p["models"] = [m for m in p.get("models", []) if m["id"] != model_id]
+            if len(p["models"]) < before:
+                _sync_asr_from_providers()
+                save_persisted_settings()
+                return True
+    return False
+
+
 def _sync_asr_from_providers() -> None:
     """将供应商列表中第一个 ASR 类型的配置同步到 settings.asr_* 字段，保持下游兼容。"""
     for p in _llm_providers:
-        if p.get("service_type") == "asr":
-            settings.asr_api_key = p.get("api_key", "")
-            settings.asr_model = p.get("model", "fun-asr-realtime")
-            settings.asr_base_url = p.get("base_url", "")
-            return
-    # 没有 ASR 类型的供应商时清空
+        for m in p.get("models", []):
+            if m.get("service_type") == "asr":
+                settings.asr_api_key = p.get("api_key", "")
+                settings.asr_model = m.get("model", "fun-asr-realtime")
+                settings.asr_base_url = p.get("base_url", "")
+                return
     settings.asr_api_key = ""
     settings.asr_model = "fun-asr-realtime"
     settings.asr_base_url = ""
 
 
+def _migrate_flat_to_nested(flat_providers: list[dict]) -> list[dict]:
+    """将旧的扁平 provider 列表按 api_key+base_url+protocol 分组为二级结构。"""
+    groups: dict[str, dict] = {}
+    for p in flat_providers:
+        key = f"{p.get('api_key', '')}|{p.get('base_url', '')}|{p.get('protocol', 'openai')}"
+        if key not in groups:
+            groups[key] = {
+                "id": uuid.uuid4().hex[:8],
+                "name": p.get("name", "未命名"),
+                "protocol": p.get("protocol", "openai"),
+                "api_key": p.get("api_key", ""),
+                "base_url": p.get("base_url", ""),
+                "models": [],
+            }
+        groups[key]["models"].append({
+            "id": p["id"],  # 保留原 id，历史数据兼容
+            "name": p.get("name", p.get("model", "")),
+            "model": p.get("model", ""),
+            "service_type": p.get("service_type", "llm"),
+        })
+    return list(groups.values())
+
+
 def _migrate_legacy_llm_to_providers(data: dict) -> list[dict]:
-    """从旧的固定槽位格式迁移到新的动态列表。"""
+    """从旧的固定槽位格式迁移到扁平列表（再由 _migrate_flat_to_nested 转二级）。"""
     providers = []
     # default slot
     if data.get("llm_api_key") and data.get("llm_model"):

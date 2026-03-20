@@ -1,486 +1,750 @@
 import { useState, useCallback, useRef } from "react"
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
-import {
-  Sparkles, Loader2, RefreshCw, Plus, Download, Copy, Check,
-  PenTool, Repeat2, Settings2,
-} from "lucide-react"
-import { cn } from "@/lib/utils"
-import { Button } from "@/components/ui/button"
+import { useQuery } from "@tanstack/react-query"
 import { creationApi } from "@/lib/api"
+import { consumeSSE } from "@/lib/sse"
 import { toast } from "sonner"
-import { PromptModuleSelector, type PromptModule } from "@/components/creation/PromptModuleSelector"
-import { ModelSlotSelector } from "@/components/creation/ModelSlotSelector"
-import { UrlExtractor } from "@/components/creation/UrlExtractor"
-import { VersionTabs } from "@/components/creation/VersionTabs"
-import { SideBySideComparison } from "@/components/creation/SideBySideComparison"
-import { TokenCounter } from "@/components/creation/TokenCounter"
-import { CreationHistoryPanel } from "@/components/creation/CreationHistoryPanel"
+import { TopBar } from "@/components/creation/TopBar"
+import { SessionSidebar } from "@/components/creation/SessionSidebar"
+import { ChatMessageList } from "@/components/creation/ChatMessageList"
+import { ChatInput } from "@/components/creation/ChatInput"
+import type { ChatMessageData } from "@/components/creation/ChatMessage"
 import { PromptModuleEditor } from "@/components/creation/PromptModuleEditor"
+import { SourceMaterialDialog } from "@/components/creation/SourceMaterialDialog"
 
-type CreationMode = "original" | "recreate"
-
-interface Version {
-  index: number
-  text: string
-}
-
-// SSE stream reader helper — 解析 "event: xxx\ndata: {...}" 格式
-async function consumeSSE(
-  response: Response,
-  onEvent: (event: string, data: any) => void,
-  onDone: () => void,
-  onError: (msg: string) => void,
-) {
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({ detail: "请求失败" }))
-    onError(err.detail || `HTTP ${response.status}`)
-    return
-  }
-
-  const reader = response.body?.getReader()
-  if (!reader) {
-    onError("无法读取响应流")
-    return
-  }
-
-  const decoder = new TextDecoder()
-  let buffer = ""
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-
-      buffer += decoder.decode(value, { stream: true })
-      const parts = buffer.split("\n\n")
-      buffer = parts.pop() || ""
-
-      for (const part of parts) {
-        let eventType = "message"
-        let dataStr = ""
-        for (const line of part.split("\n")) {
-          if (line.startsWith("event: ")) eventType = line.slice(7).trim()
-          else if (line.startsWith("data: ")) dataStr = line.slice(6).trim()
-        }
-        if (!dataStr) continue
-        try {
-          const parsed = JSON.parse(dataStr)
-          onEvent(eventType, parsed)
-        } catch {
-          // skip unparseable
-        }
-      }
-    }
-    onDone()
-  } catch (e: any) {
-    onError(e.message || "流式读取失败")
-  }
+interface ImageAttachment {
+  data: string
+  name: string
 }
 
 export default function ContentCreation() {
-  const queryClient = useQueryClient()
 
-  // ── State ──
-  const [mode, setMode] = useState<CreationMode>("original")
-  const [modelSlot, setModelSlot] = useState("default")
-  const [count, setCount] = useState(1)
-  const [topic, setTopic] = useState("")
-  const [selectedModuleIds, setSelectedModuleIds] = useState<number[]>([])
-
-  // Recreate state
-  const [sourceText, setSourceText] = useState("")
-  const [sourceMeta, setSourceMeta] = useState<{ title?: string; platform?: string }>({})
-
-  // Results
-  const [versions, setVersions] = useState<Version[]>([])
-  const [activeVersionIndex, setActiveVersionIndex] = useState(0)
+  // ── 会话状态 ──
+  const [sessionId, setSessionId] = useState<number | null>(null)
+  const [messages, setMessages] = useState<ChatMessageData[]>([])
   const [isStreaming, setIsStreaming] = useState(false)
-  const [streamingVersionIndex, setStreamingVersionIndex] = useState(0)
   const abortRef = useRef<AbortController | null>(null)
 
-  // Module editor
-  const [editorOpen, setEditorOpen] = useState(false)
-  const [editingModule, setEditingModule] = useState<PromptModule | null>(null)
-
-  // Copied state
-  const [copied, setCopied] = useState(false)
-
-  // ── Queries ──
-  const { data: modulesData } = useQuery({
-    queryKey: ["creation-modules"],
-    queryFn: creationApi.listModules,
+  // ── 提示词 ──
+  const [selectedPromptId, setSelectedPromptId] = useState<number | null>(null)
+  const { data: promptsData } = useQuery({
+    queryKey: ["creation-prompts"],
+    queryFn: creationApi.listPrompts,
   })
+  const prompts: any[] = promptsData?.items ?? promptsData ?? []
+  const effectivePromptId = selectedPromptId
 
-  const modules: PromptModule[] = modulesData?.items ?? modulesData ?? []
+  // ── 输入框工具栏配置 ──
+  const [wordCount, setWordCount] = useState(() => Number(localStorage.getItem("cc_word_count") ?? "150") || 150)
+  const [versionCount, setVersionCount] = useState(1)
+  const [modelSlots, setModelSlots] = useState<string[]>(["default"])
+  const [contextTurns, setContextTurns] = useState(4)
 
-  const seedMutation = useMutation({
-    mutationFn: creationApi.seedModules,
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["creation-modules"] })
-      toast.success("内置模块已导入")
-    },
-    onError: (e: Error) => toast.error(e.message),
+  // 兼容：单模型slot取第一个
+  const modelSlot = modelSlots[0] || "default"
+
+  // ── UI ──
+  const [sidebarOpen, setSidebarOpen] = useState(true)
+  const [moduleEditorOpen, setModuleEditorOpen] = useState(false)
+  const [sourceMaterialDialogOpen, setSourceMaterialDialogOpen] = useState(false)
+  const [hasExtractedSource, setHasExtractedSource] = useState(false)
+
+  // ── 会话列表 ──
+  const { data: sessionsData, refetch: refetchSessions } = useQuery({
+    queryKey: ["chat-sessions"],
+    queryFn: () => creationApi.listChatSessions(),
   })
+  const sessions: any[] = sessionsData?.items ?? sessionsData ?? []
 
-  // ── Derived ──
-  const totalTokens = modules
-    .filter((m) => selectedModuleIds.includes(m.id))
-    .reduce((sum, m) => sum + Math.ceil((m.prompt_text?.length || 0) * 1.5), 0)
+  // ── 当前会话标题 ──
+  const currentSession = sessions.find((s: any) => s.id === sessionId)
+  const sessionTitle = currentSession?.title || "新对话"
 
-  const topicTokenEstimate = Math.ceil(topic.length * 1.5)
-
-  // ── Module toggle handlers ──
-  const handleToggleModule = useCallback((id: number) => {
-    setSelectedModuleIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
-    )
-  }, [])
-
-  const handleSelectAllModules = useCallback(() => {
-    setSelectedModuleIds(modules.map((m) => m.id))
-  }, [modules])
-
-  const handleDeselectAllModules = useCallback(() => {
-    setSelectedModuleIds([])
-  }, [])
-
-  // ── Generate ──
-  const handleGenerate = useCallback(async () => {
-    setIsStreaming(true)
-    setVersions([])
-    setActiveVersionIndex(0)
-
-    const newVersions: Version[] = []
-    for (let i = 0; i < count; i++) {
-      newVersions.push({ index: i, text: "" })
+  // ── 提示词变更时应用默认值 ──
+  const handlePromptChange = useCallback((id: number) => {
+    setSelectedPromptId(id)
+    const p = prompts.find((t: any) => t.id === id)
+    if (p) {
+      if (p.default_version_count) setVersionCount(p.default_version_count)
+      if (p.requires_source) setSourceMaterialDialogOpen(true)
     }
-    setVersions([...newVersions])
+  }, [prompts])
 
+  // ── 清除提示词（回到对话模式）──
+  const handlePromptClear = useCallback(() => {
+    setSelectedPromptId(null)
+  }, [])
+
+  // ── 字数变更（用户手动）：写入 localStorage 作为原创默认值 ──
+  const handleWordCountChange = useCallback((v: number) => {
+    setWordCount(v)
+    localStorage.setItem("cc_word_count", String(v))
+  }, [])
+
+  // ── 素材弹窗用 ──
+  const selectedPromptName = prompts.find((p: any) => p.id === selectedPromptId)?.name
+
+  // ── 确保会话存在 ──
+  const ensureSession = useCallback(async (): Promise<number | null> => {
+    if (sessionId) return sessionId
     try {
-      for (let i = 0; i < count; i++) {
-        setStreamingVersionIndex(i)
-        setActiveVersionIndex(i)
+      const res = await creationApi.createChatSession({
+        template_id: effectivePromptId,
+        model_slot: modelSlot,
+        context_turns: contextTurns,
+      })
+      const id = res.id ?? res.session_id
+      setSessionId(id)
+      refetchSessions()
+      return id
+    } catch (e: any) {
+      toast.error(e.message || "创建对话失败")
+      return null
+    }
+  }, [sessionId, effectivePromptId, modelSlot, contextTurns, refetchSessions])
 
-        const ids = selectedModuleIds.length > 0 ? selectedModuleIds : []
-        let response: Response
-
-        if (mode === "original") {
-          response = await creationApi.generateStream({
-            module_ids: ids,
-            model_slot: modelSlot,
-            version_count: 1,
-            topic: topic || "",
-          })
-        } else {
-          response = await creationApi.recreateStream({
-            module_ids: ids,
-            model_slot: modelSlot,
-            version_count: 1,
-            source_text: sourceText || "",
-            source_url: "",
-            source_platform: "",
-          })
+  // ── 加载会话消息 ──
+  const loadSession = useCallback(async (sid: number) => {
+    setSessionId(sid)
+    setMessages([])
+    try {
+      const data = await creationApi.getChatSession(sid)
+      if (data.messages) {
+        setMessages(data.messages.map((m: any) => ({
+          id: m.id,
+          role: m.role,
+          content: m.content,
+          attachments: m.attachments,
+          token_count: m.token_count,
+          metadata: m.metadata,
+          created_at: m.created_at,
+        })))
+      }
+      if (data.session) {
+        setModelSlots([data.session.model_slot || "default"])
+        setContextTurns(data.session.context_turns || 4)
+        if (data.session.template_id) {
+          setSelectedPromptId(data.session.template_id)
         }
-
-        await consumeSSE(
-          response,
-          (event, data) => {
-            if (event === "token") {
-              // 流式 token 追加
-              newVersions[i] = {
-                index: i,
-                text: newVersions[i].text + (data.text ?? ""),
-              }
-              setVersions([...newVersions])
-            } else if (event === "version_done") {
-              // 单版本完成，用完整文本覆盖
-              if (data.text) {
-                newVersions[i] = { index: i, text: data.text }
-                setVersions([...newVersions])
-              }
-            } else if (event === "error") {
-              toast.error(`版本 ${i + 1}: ${data.message || "生成失败"}`)
-            }
-          },
-          () => { },
-          (msg) => {
-            toast.error(`版本 ${i + 1} 生成失败: ${msg}`)
-          }
-        )
       }
     } catch (e: any) {
-      toast.error(e.message || "生成失败")
-    } finally {
-      setIsStreaming(false)
-      queryClient.invalidateQueries({ queryKey: ["creation-tasks"] })
+      toast.error("加载会话失败")
     }
-  }, [mode, topic, selectedModuleIds, modelSlot, count, sourceText, queryClient])
-
-  // ── Copy result ──
-  const handleCopyResult = useCallback(async () => {
-    const text = versions[activeVersionIndex]?.text
-    if (!text) return
-    await navigator.clipboard.writeText(text)
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
-  }, [versions, activeVersionIndex])
-
-  // ── History select ──
-  const handleHistorySelect = useCallback((task: any) => {
-    // 后端返回 result_versions: string[]
-    const results = task.result_versions || []
-    if (results.length > 0) {
-      setVersions(results.map((text: string, i: number) => ({ index: i, text })))
-      setActiveVersionIndex(0)
-    }
-    if (task.task_type) setMode(task.task_type as CreationMode)
-    if (task.topic) setTopic(task.topic)
-    if (task.source_text) setSourceText(task.source_text)
   }, [])
 
-  const canGenerate = mode === "original"
-    ? (topic.trim() || selectedModuleIds.length > 0)
-    : (sourceText.trim())
+  // ── 新建会话 ──
+  const handleNewSession = useCallback(() => {
+    setSessionId(null)
+    setMessages([])
+    setHasExtractedSource(false)
+    setSelectedPromptId(null)
+    setModelSlots(["default"])
+    setVersionCount(1)
+    setWordCount(0)
+  }, [])
+
+  // ── 删除会话 ──
+  const handleDeleteSession = useCallback(async (sid: number) => {
+    try {
+      await creationApi.deleteChatSession(sid)
+      if (sessionId === sid) {
+        setSessionId(null)
+        setMessages([])
+      }
+      refetchSessions()
+    } catch (e: any) {
+      toast.error("删除会话失败")
+    }
+  }, [sessionId, refetchSessions])
+
+  // ── 更新会话标题 ──
+  const handleTitleChange = useCallback(async (title: string) => {
+    if (!sessionId) return
+    try {
+      await creationApi.updateChatSession(sessionId, { title })
+      refetchSessions()
+    } catch {}
+  }, [sessionId, refetchSessions])
+
+  // ── 更新模型/上下文 ──
+  const handleModelSlotsChange = useCallback(async (slots: string[]) => {
+    setModelSlots(slots)
+    if (sessionId) {
+      try { await creationApi.updateChatSession(sessionId, { model_slot: slots[0] || "default" }) } catch {}
+    }
+  }, [sessionId])
+
+  const handleContextTurnsChange = useCallback(async (turns: number) => {
+    setContextTurns(turns)
+    if (sessionId) {
+      try { await creationApi.updateChatSession(sessionId, { context_turns: turns }) } catch {}
+    }
+  }, [sessionId])
+
+  // ── 模型列表 ──
+  const { data: modelsData } = useQuery({
+    queryKey: ["creation-models"],
+    queryFn: creationApi.getModels,
+  })
+  const models = Array.isArray(modelsData) && modelsData.length > 0 ? modelsData : []
+
+  // ── 提取文案回调（保存为source_text消息） ──
+  const handleSourceExtracted = useCallback(async (text: string, platform?: string) => {
+    // 每次提取 = 新任务，彻底重置消息（保留 selectedPromptId，用户可能已选提示词）
+    setMessages([])
+    setHasExtractedSource(true)
+
+    // 直接创建新 session（不用 ensureSession 避免旧 sessionId 闭包问题）
+    let sid: number | null = null
+    try {
+      const res = await creationApi.createChatSession({
+        model_slot: "default",
+        context_turns: contextTurns,
+      })
+      sid = res.id ?? res.session_id
+      setSessionId(sid)
+      refetchSessions()
+    } catch (e: any) {
+      toast.error(e.message || "创建对话失败")
+      return
+    }
+    if (!sid) return
+
+    const wordLen = text.replace(/\s/g, "").length
+    const sourceMsg: ChatMessageData = {
+      role: "user",
+      content: text,
+      metadata: { type: "source_text", platform, word_count: wordLen },
+    }
+    setMessages([sourceMsg])  // 只有原文，无历史
+    if (wordLen > 0) setWordCount(Math.round(wordLen / 10) * 10)
+
+    // 保存到后端
+    try {
+      const res = await fetch(`/api/creation/chat/sessions/${sid}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: text,
+          model_slot: "default",
+          source_text_meta: { type: "source_text", platform, word_count: wordLen },
+        }),
+      })
+      const data = await res.json()
+      if (data.id) {
+        setMessages((prev) => {
+          const updated = [...prev]
+          const lastIdx = updated.length - 1
+          if (updated[lastIdx]?.metadata?.type === "source_text" && !updated[lastIdx].id) {
+            updated[lastIdx] = { ...updated[lastIdx], id: data.id }
+          }
+          return updated
+        })
+      }
+    } catch {}
+  }, [contextTurns, refetchSessions])
+
+  // ── 素材弹窗回调 ──
+  const handleSourceMaterialConfirm = useCallback((text: string, meta?: { platform?: string; filename?: string }) => {
+    setSourceMaterialDialogOpen(false)
+    handleSourceExtracted(text, meta?.platform)
+  }, [handleSourceExtracted])
+
+  const handleSourceMaterialCancel = useCallback(() => {
+    setSourceMaterialDialogOpen(false)
+    setSelectedPromptId(null)
+  }, [])
+
+  // ── 统一提交（合并发送+生成） ──
+  const handleSubmit = useCallback(async (params: {
+    text: string
+    sourceText?: string
+    attachments?: ImageAttachment[]
+    isGenerate: boolean
+  }) => {
+    const { text, sourceText, attachments: imageAttachments, isGenerate } = params
+    // 判断当前提示词是否需要原文（非原创模式）
+    const currentPrompt = prompts.find((p: any) => p.id === effectivePromptId)
+    const needsSource = currentPrompt?.requires_source ?? false
+    // 原创模式：不传 source_text；非原创模式：取提取的原文
+    const effectiveSourceText = needsSource
+      ? (sourceText || messages.find(m => (m.metadata as any)?.type === "source_text")?.content || "")
+      : ""
+
+    if (modelSlots.length > 1) {
+      // 多模型对比路径（优先级最高）
+      const sid = await ensureSession()
+      if (!sid) return
+
+      const attachments = imageAttachments?.map((img) => {
+        const match = img.data.match(/^data:([^;]+);base64,(.+)$/)
+        if (match) return { type: "image", media_type: match[1], data: match[2] }
+        return { type: "image", media_type: "image/png", data: img.data }
+      })
+
+      const userContent = isGenerate ? (text || (sourceText ? "创作文案" : "生成文案")) : text
+      const userMsg: ChatMessageData = { role: "user", content: userContent, attachments }
+      setMessages((prev) => [...prev, userMsg])
+      setSelectedPromptId(null)
+      setIsStreaming(true)
+
+      const controller = new AbortController()
+      abortRef.current = controller
+
+      const body: any = { content: userContent, model_slot: modelSlot, model_slots: modelSlots, attachments }
+      if (isGenerate) {
+        body.generate_params = {
+          template_id: effectivePromptId,
+          word_count: wordCount,
+          version_count: versionCount,
+          topic: text || "",
+          source_text: effectiveSourceText,
+        }
+      }
+
+      try {
+        const res = await fetch(`/api/creation/chat/sessions/${sid}/messages`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        })
+
+        await consumeSSE(
+          res,
+          (event, data) => {
+            if (event === "user_message") {
+              setMessages((prev) => {
+                const updated = [...prev]
+                for (let i = updated.length - 1; i >= 0; i--) {
+                  if (updated[i].role === "user" && !updated[i].id) {
+                    updated[i] = { ...updated[i], id: data.id }
+                    break
+                  }
+                }
+                return updated
+              })
+              refetchSessions()
+            } else if (event === "model_start") {
+              setMessages((prev) => [...prev, {
+                role: "assistant",
+                content: "",
+                metadata: { type: "chat", model_name: data.model_name, compare_group_id: data.compare_group_id, slot: data.slot },
+              }])
+            } else if (event === "token") {
+              setMessages((prev) => {
+                const updated = [...prev]
+                for (let i = updated.length - 1; i >= 0; i--) {
+                  const m = updated[i]
+                  if (m.role === "assistant" && (m.metadata as any)?.slot === data.slot) {
+                    updated[i] = { ...m, content: m.content + (data.text ?? "") }
+                    break
+                  }
+                }
+                return updated
+              })
+            } else if (event === "model_done") {
+              setMessages((prev) => {
+                const updated = [...prev]
+                for (let i = updated.length - 1; i >= 0; i--) {
+                  const m = updated[i]
+                  if (m.role === "assistant" && (m.metadata as any)?.slot === data.slot) {
+                    updated[i] = {
+                      ...m,
+                      id: data.message_id,
+                      content: data.content,
+                      token_count: data.token_count,
+                      metadata: { ...m.metadata, token_count: data.token_count },
+                    }
+                    break
+                  }
+                }
+                return updated
+              })
+            } else if (event === "done") {
+              setIsStreaming(false)
+              setModelSlots(["default"])
+              setVersionCount(1)
+              setWordCount(0)
+              refetchSessions()
+            } else if (event === "error" || event === "model_error") {
+              toast.error(data.message ?? "发送失败")
+              setIsStreaming(false)
+            }
+          },
+          () => setIsStreaming(false),
+          (err) => { toast.error(err); setIsStreaming(false) },
+        )
+      } catch (e: any) {
+        if (e.name !== "AbortError") toast.error(e.message || "发送失败")
+        setIsStreaming(false)
+      }
+    } else if (isGenerate) {
+      const sid = await ensureSession()
+      if (!sid) return
+
+      const userContent = text || (sourceText ? "创作文案" : "生成文案")
+      const userMsg: ChatMessageData = { role: "user", content: userContent }
+      setMessages((prev) => [...prev, userMsg])
+      setSelectedPromptId(null)
+      setIsStreaming(true)
+
+      const controller = new AbortController()
+      abortRef.current = controller
+
+      const generateParams: any = {
+        template_id: effectivePromptId,
+        word_count: wordCount,
+        version_count: versionCount,
+        topic: text || "",
+        source_text: effectiveSourceText,
+      }
+
+      try {
+        const res = await fetch(`/api/creation/chat/sessions/${sid}/messages`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            content: userContent,
+            model_slot: modelSlot,
+            generate_params: generateParams,
+          }),
+          signal: controller.signal,
+        })
+
+        await consumeSSE(
+          res,
+          (event, data) => {
+            if (event === "user_message") {
+              setMessages((prev) => {
+                const updated = [...prev]
+                for (let i = updated.length - 1; i >= 0; i--) {
+                  if (updated[i].role === "user" && !updated[i].id) {
+                    updated[i] = { ...updated[i], id: data.id }
+                    break
+                  }
+                }
+                return updated
+              })
+              refetchSessions()
+            } else if (event === "version_start") {
+              setMessages((prev) => [...prev, {
+                role: "assistant",
+                content: "",
+                metadata: {
+                  type: "generate",
+                  generate_group_id: data.generate_group_id,
+                  version_index: data.version_index,
+                  version_total: data.version_total,
+                },
+              }])
+            } else if (event === "token") {
+              setMessages((prev) => {
+                const updated = [...prev]
+                const last = updated[updated.length - 1]
+                if (last?.role === "assistant") {
+                  updated[updated.length - 1] = { ...last, content: last.content + (data.text ?? "") }
+                }
+                return updated
+              })
+            } else if (event === "version_done") {
+              setMessages((prev) => {
+                const updated = [...prev]
+                const last = updated[updated.length - 1]
+                if (last?.role === "assistant") {
+                  updated[updated.length - 1] = {
+                    ...last,
+                    id: data.message_id,
+                    content: data.content,
+                    token_count: data.token_count,
+                    metadata: { ...last.metadata, token_count: data.token_count, word_count: data.word_count, model_name: data.model_name },
+                  }
+                }
+                return updated
+              })
+            } else if (event === "done") {
+              setIsStreaming(false)
+              setModelSlots(["default"])
+              setVersionCount(1)
+              setWordCount(0)
+              refetchSessions()
+            } else if (event === "error") {
+              toast.error(data.message ?? "生成失败")
+              setIsStreaming(false)
+            }
+          },
+          () => setIsStreaming(false),
+          (err) => { toast.error(err); setIsStreaming(false) },
+        )
+      } catch (e: any) {
+        if (e.name !== "AbortError") toast.error(e.message || "生成失败")
+        setIsStreaming(false)
+      }
+    } else {
+      // 普通对话路径（单模型）
+      const sid = await ensureSession()
+      if (!sid) return
+
+      const attachments = imageAttachments?.map((img) => {
+        const match = img.data.match(/^data:([^;]+);base64,(.+)$/)
+        if (match) return { type: "image", media_type: match[1], data: match[2] }
+        return { type: "image", media_type: "image/png", data: img.data }
+      })
+
+      const userMsg: ChatMessageData = { role: "user", content: text, attachments }
+      const assistantMsg: ChatMessageData = { role: "assistant", content: "" }
+      setMessages((prev) => [...prev, userMsg, assistantMsg])
+      setSelectedPromptId(null)
+      setIsStreaming(true)
+
+      const controller = new AbortController()
+      abortRef.current = controller
+
+      try {
+        const res = await fetch(`/api/creation/chat/sessions/${sid}/messages`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: text, model_slot: modelSlot, attachments }),
+          signal: controller.signal,
+        })
+
+        await consumeSSE(
+          res,
+          (event, data) => {
+            if (event === "token") {
+              setMessages((prev) => {
+                const updated = [...prev]
+                const last = updated[updated.length - 1]
+                if (last?.role === "assistant") {
+                  updated[updated.length - 1] = { ...last, content: last.content + (data.text ?? "") }
+                }
+                return updated
+              })
+            } else if (event === "done") {
+              setMessages((prev) => {
+                const updated = [...prev]
+                const last = updated[updated.length - 1]
+                if (last?.role === "assistant" && data.message_id) {
+                  updated[updated.length - 1] = {
+                    ...last,
+                    id: data.message_id,
+                    token_count: data.token_count,
+                    metadata: { type: "chat", token_count: data.token_count, model_name: data.model_name },
+                  }
+                }
+                return updated
+              })
+              setIsStreaming(false)
+              refetchSessions()
+            } else if (event === "user_message") {
+              setMessages((prev) => {
+                const updated = [...prev]
+                const userIdx = updated.length - 2
+                if (userIdx >= 0 && updated[userIdx]?.role === "user") {
+                  updated[userIdx] = { ...updated[userIdx], id: data.id }
+                }
+                return updated
+              })
+              refetchSessions()
+            } else if (event === "error") {
+              toast.error(data.message ?? "发送失败")
+              setIsStreaming(false)
+            }
+          },
+          () => setIsStreaming(false),
+          (err) => { toast.error(err); setIsStreaming(false) },
+        )
+      } catch (e: any) {
+        if (e.name !== "AbortError") toast.error(e.message || "发送失败")
+        setIsStreaming(false)
+      }
+    }
+  }, [ensureSession, effectivePromptId, wordCount, versionCount, modelSlot, modelSlots, messages, prompts, refetchSessions])
+
+  // ── 删除消息 ──
+  const handleDeleteMessage = useCallback(async (messageId: number) => {
+    if (!sessionId) return
+    try {
+      await creationApi.deleteMessage(sessionId, messageId)
+      setMessages((prev) => prev.filter((m) => m.id !== messageId))
+    } catch {
+      toast.error("删除失败")
+    }
+  }, [sessionId])
+
+  // ── 编辑消息 ──
+  const handleEditMessage = useCallback(async (messageId: number, newContent: string) => {
+    if (!sessionId) return
+    try {
+      await fetch(`/api/creation/chat/sessions/${sessionId}/messages/${messageId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: newContent }),
+      })
+      setMessages((prev) => prev.map((m) => m.id === messageId ? { ...m, content: newContent } : m))
+    } catch {
+      toast.error("编辑失败")
+    }
+  }, [sessionId])
+
+  // ── 入库 ──
+  const handleToLibrary = useCallback(async (messageId: number) => {
+    if (!sessionId) return
+    try {
+      // 默认入第一个分类
+      const cats = await creationApi.listContentCategories()
+      const catList = cats?.items ?? cats ?? []
+      if (catList.length === 0) {
+        toast.error("请先创建文案分类")
+        return
+      }
+      await creationApi.messageToLibrary(sessionId, messageId, { category_id: catList[0].id })
+      toast.success("已加入文案库")
+    } catch {
+      toast.error("入库失败")
+    }
+  }, [sessionId])
+
+  // ── 重新提取（删除当前source_text消息） ──
+  const handleReExtract = useCallback(async (messageId: number) => {
+    if (!sessionId) return
+    try {
+      await creationApi.deleteMessage(sessionId, messageId)
+      setMessages((prev) => prev.filter((m) => m.id !== messageId))
+      toast.success("已删除，请重新提取文案")
+    } catch {
+      toast.error("删除失败")
+    }
+  }, [sessionId])
+  const handleRegenerate = useCallback(async (messageId?: number) => {
+    if (!sessionId || !messageId) return
+    setIsStreaming(true)
+
+    try {
+      const res = await fetch(
+        `/api/creation/chat/sessions/${sessionId}/messages/${messageId}/regenerate?model_slot=${modelSlot}`,
+        { method: "POST" },
+      )
+
+      // 移除该消息
+      setMessages((prev) => {
+        const idx = prev.findIndex((m) => m.id === messageId)
+        if (idx >= 0) return [...prev.slice(0, idx), { role: "assistant" as const, content: "" }]
+        return [...prev, { role: "assistant" as const, content: "" }]
+      })
+
+      await consumeSSE(
+        res,
+        (event, data) => {
+          if (event === "token") {
+            setMessages((prev) => {
+              const updated = [...prev]
+              const last = updated[updated.length - 1]
+              if (last?.role === "assistant") {
+                updated[updated.length - 1] = { ...last, content: last.content + (data.text ?? "") }
+              }
+              return updated
+            })
+          } else if (event === "done") {
+            setMessages((prev) => {
+              const updated = [...prev]
+              const last = updated[updated.length - 1]
+              if (last?.role === "assistant") {
+                updated[updated.length - 1] = {
+                  ...last,
+                  id: data.message_id,
+                  token_count: data.token_count,
+                  metadata: { type: "chat", token_count: data.token_count },
+                }
+              }
+              return updated
+            })
+            setIsStreaming(false)
+          } else if (event === "error") {
+            toast.error(data.message ?? "重新生成失败")
+            setIsStreaming(false)
+          }
+        },
+        () => setIsStreaming(false),
+        (err) => { toast.error(err); setIsStreaming(false) },
+      )
+    } catch (e: any) {
+      if (e.name !== "AbortError") toast.error(e.message || "重新生成失败")
+      setIsStreaming(false)
+    }
+  }, [sessionId, modelSlot])
 
   return (
-    <div className="space-y-0 -mt-4 -mx-6">
-      {/* ── Top Bar ── */}
-      <div className="sticky top-14 z-20 bg-card/90 backdrop-blur-sm border-b px-6">
-        <div className="flex items-center gap-3 h-11">
-          <Sparkles className="h-4 w-4 text-primary" />
-          <span className="text-sm font-semibold">文案创作</span>
+    <div className="flex -m-6 -mb-10 h-[calc(100vh-3.5rem-1.75rem)] overflow-hidden">
+      {/* 左侧：会话侧边栏 */}
+      <SessionSidebar
+        sessions={sessions}
+        currentSessionId={sessionId}
+        isOpen={sidebarOpen}
+        onToggle={() => setSidebarOpen(!sidebarOpen)}
+        onSelectSession={loadSession}
+        onNewSession={handleNewSession}
+        onDeleteSession={handleDeleteSession}
+      />
 
-          <div className="ml-auto flex items-center gap-3">
-            <ModelSlotSelector value={modelSlot} onChange={setModelSlot} />
+      {/* 右侧：主内容区 */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* 顶部工具栏 */}
+        <TopBar
+          sessionTitle={sessionTitle}
+          onTitleChange={handleTitleChange}
+          sidebarOpen={sidebarOpen}
+          onToggleSidebar={() => setSidebarOpen(!sidebarOpen)}
+        />
 
-            <div className="flex items-center gap-1.5">
-              <span className="text-xs text-muted-foreground">数量</span>
-              <select
-                value={count}
-                onChange={(e) => setCount(Number(e.target.value))}
-                className="h-7 px-1.5 rounded border bg-card text-xs text-foreground focus:outline-none"
-              >
-                {[1, 2, 3, 5].map((n) => (
-                  <option key={n} value={n}>{n}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-        </div>
+        {/* 消息列表 */}
+        <ChatMessageList
+          messages={messages}
+          isStreaming={isStreaming}
+          sessionId={sessionId ?? undefined}
+          onRegenerate={handleRegenerate}
+          onDelete={handleDeleteMessage}
+          onToLibrary={handleToLibrary}
+          onEditMessage={handleEditMessage}
+          onReExtract={handleReExtract}
+        />
+
+        {/* 输入区域 */}
+        <ChatInput
+          onSubmit={handleSubmit}
+          disabled={isStreaming}
+          prompts={prompts}
+          selectedPromptId={effectivePromptId}
+          onPromptChange={handlePromptChange}
+          onPromptClear={handlePromptClear}
+          wordCount={wordCount}
+          onWordCountChange={handleWordCountChange}
+          versionCount={versionCount}
+          onVersionCountChange={setVersionCount}
+          modelSlots={modelSlots}
+          onModelSlotsChange={handleModelSlotsChange}
+          contextTurns={contextTurns}
+          onContextTurnsChange={handleContextTurnsChange}
+          models={models}
+          onEditModules={() => setModuleEditorOpen(true)}
+          onOpenSourceDialog={() => setSourceMaterialDialogOpen(true)}
+          hasExtractedSource={hasExtractedSource}
+        />
       </div>
 
-      <div className="px-6 py-4 space-y-5 max-w-4xl mx-auto">
-        {/* ── Mode Switch ── */}
-        <div className="flex items-center gap-1 p-1 rounded-lg bg-card/50 border w-fit">
-          <button
-            onClick={() => setMode("original")}
-            className={cn(
-              "flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-all",
-              mode === "original"
-                ? "bg-primary/10 text-primary"
-                : "text-muted-foreground hover:text-foreground"
-            )}
-          >
-            <PenTool className="h-3.5 w-3.5" />
-            原创
-          </button>
-          <button
-            onClick={() => setMode("recreate")}
-            className={cn(
-              "flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-all",
-              mode === "recreate"
-                ? "bg-primary/10 text-primary"
-                : "text-muted-foreground hover:text-foreground"
-            )}
-          >
-            <Repeat2 className="h-3.5 w-3.5" />
-            二创
-          </button>
-        </div>
+      {/* 素材获取弹窗 */}
+      <SourceMaterialDialog
+        open={sourceMaterialDialogOpen}
+        promptName={selectedPromptName}
+        onConfirm={handleSourceMaterialConfirm}
+        onCancel={handleSourceMaterialCancel}
+      />
 
-        {/* ── Recreate Source ── */}
-        {mode === "recreate" && (
-          <div className="space-y-3">
-            <UrlExtractor
-              onExtracted={(text, meta) => {
-                setSourceText(text)
-                setSourceMeta(meta || {})
-                const source = meta?.filename ? `文件识别成功（${meta.filename}）` : meta?.platform ? `${meta.platform}文案提取成功` : "内容提取成功"
-                toast.success(source)
-              }}
-            />
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-muted-foreground">
-                原文内容
-                {sourceMeta.title && (
-                  <span className="ml-2 text-foreground/60">- {sourceMeta.title}</span>
-                )}
-              </label>
-              <textarea
-                value={sourceText}
-                onChange={(e) => setSourceText(e.target.value)}
-                placeholder="粘贴原文内容，或通过上方链接提取..."
-                rows={5}
-                className="w-full px-3 py-2 rounded-md border bg-card text-sm resize-none focus:outline-none focus:ring-1 focus:ring-primary leading-relaxed"
-              />
-              {sourceText && (
-                <TokenCounter
-                  charCount={sourceText.length}
-                  tokenEstimate={Math.ceil(sourceText.length * 1.5)}
-                />
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* ── Topic Input ── */}
-        <div className="space-y-1.5">
-          <label className="text-xs font-medium text-muted-foreground">
-            主题 / 创作方向{mode === "recreate" ? "（可选）" : ""}
-          </label>
-          <input
-            value={topic}
-            onChange={(e) => setTopic(e.target.value)}
-            placeholder={mode === "original" ? "输入创作主题..." : "可补充改写方向..."}
-            className="w-full h-9 px-3 rounded-md border bg-card text-sm placeholder:text-muted-foreground/50 focus:outline-none focus:ring-1 focus:ring-primary"
-          />
-          {topic && (
-            <TokenCounter
-              charCount={topic.length}
-              tokenEstimate={topicTokenEstimate}
-              className="mt-1"
-            />
-          )}
-        </div>
-
-        {/* ── Prompt Modules ── */}
-        <div className="space-y-2">
-          <PromptModuleSelector
-            modules={modules}
-            selectedIds={selectedModuleIds}
-            onToggle={handleToggleModule}
-            onSelectAll={handleSelectAllModules}
-            onDeselectAll={handleDeselectAllModules}
-            totalTokens={totalTokens}
-          />
-          <div className="flex items-center gap-2">
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-7 text-xs"
-              onClick={() => { setEditingModule(null); setEditorOpen(true) }}
-            >
-              <Plus className="h-3 w-3 mr-1" />
-              新建模块
-            </Button>
-            {modules.length === 0 && (
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-7 text-xs"
-                onClick={() => seedMutation.mutate()}
-                disabled={seedMutation.isPending}
-              >
-                {seedMutation.isPending && <Loader2 className="h-3 w-3 mr-1 animate-spin" />}
-                <Download className="h-3 w-3 mr-1" />
-                导入内置模块
-              </Button>
-            )}
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-7 text-xs"
-              onClick={() => {
-                const mod = modules.find((m) => selectedModuleIds.includes(m.id))
-                if (mod) { setEditingModule(mod); setEditorOpen(true) }
-              }}
-              disabled={selectedModuleIds.length === 0}
-            >
-              <Settings2 className="h-3 w-3 mr-1" />
-              编辑所选
-            </Button>
-          </div>
-        </div>
-
-        {/* ── Generate Button ── */}
-        <Button
-          onClick={handleGenerate}
-          disabled={!canGenerate || isStreaming}
-          className="w-full h-10"
-        >
-          {isStreaming ? (
-            <>
-              <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-              生成中...
-            </>
-          ) : (
-            <>
-              <Sparkles className="h-4 w-4 mr-2" />
-              {mode === "original" ? "开始创作" : "开始二创"}
-            </>
-          )}
-        </Button>
-
-        {/* ── Results ── */}
-        {versions.length > 0 && (
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-medium">创作结果</span>
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 text-xs"
-                  onClick={handleCopyResult}
-                  disabled={!versions[activeVersionIndex]?.text || isStreaming}
-                >
-                  {copied ? (
-                    <Check className="h-3 w-3 mr-1 text-green-400" />
-                  ) : (
-                    <Copy className="h-3 w-3 mr-1" />
-                  )}
-                  复制
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 text-xs"
-                  onClick={handleGenerate}
-                  disabled={isStreaming}
-                >
-                  <RefreshCw className="h-3 w-3 mr-1" />
-                  重新生成
-                </Button>
-              </div>
-            </div>
-
-            <VersionTabs
-              versions={versions}
-              activeIndex={activeVersionIndex}
-              onSelect={setActiveVersionIndex}
-              isStreaming={isStreaming}
-              streamingIndex={streamingVersionIndex}
-            />
-          </div>
-        )}
-
-        {/* ── Side-by-side comparison (recreate mode) ── */}
-        {mode === "recreate" && sourceText && versions.length > 0 && !isStreaming && (
-          <SideBySideComparison
-            original={sourceText}
-            rewritten={versions[activeVersionIndex]?.text ?? ""}
-          />
-        )}
-
-        {/* ── History ── */}
-        <CreationHistoryPanel onSelect={handleHistorySelect} />
-      </div>
-
-      {/* ── Module Editor Dialog ── */}
+      {/* 提示词编辑Sheet */}
       <PromptModuleEditor
-        module={editingModule}
-        open={editorOpen}
-        onClose={() => { setEditorOpen(false); setEditingModule(null) }}
+        open={moduleEditorOpen}
+        onClose={() => setModuleEditorOpen(false)}
+        promptId={effectivePromptId}
+        onPromptChange={handlePromptChange}
       />
     </div>
   )

@@ -13,7 +13,6 @@ from app.models.search_result import SearchResult
 from app.models.recommendation import Recommendation
 from app.models.seo_keyword_entry import SeoKeywordEntry
 from app.models.intention_config import IntentionConfig
-from app.models.prompt_module import PromptModule
 from app.models.creation_task import CreationTask
 
 __all__ = [
@@ -22,5 +21,5 @@ __all__ = [
     "PipelineConfig", "PipelineRun", "ContentPerformance",
     "TopicSelection", "SearchKeyword", "SearchSnapshot", "SearchResult",
     "Recommendation", "SeoKeywordEntry", "IntentionConfig",
-    "PromptModule", "CreationTask",
+    "CreationTask",
 ]

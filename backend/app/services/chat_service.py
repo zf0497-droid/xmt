@@ -246,12 +246,27 @@ async def _chat_stream(
             token_count += 1
             yield _sse_event("token", {"text": chunk})
 
+        debug_context = {
+            "session_id": session.id,
+            "template_id": session.template_id,
+            "context_turns": session.context_turns,
+            "slot": slot,
+            "model_config": {k: v for k, v in model_config.items() if k != "api_key"},
+        }
+        ai_meta = {
+            "type": "chat",
+            "token_count": token_count,
+            "model_name": model_name,
+            "debug_context": debug_context,
+            "debug_request": messages,
+            "debug_response": {"content": full_text, "token_count": token_count, "model_name": model_name},
+        }
         ai_msg = ChatMessage(
             session_id=session.id,
             role="assistant",
             content=full_text,
             token_count=token_count,
-            msg_metadata=json.dumps({"type": "chat", "token_count": token_count, "model_name": model_name}, ensure_ascii=False),
+            msg_metadata=json.dumps(ai_meta, ensure_ascii=False),
         )
         db.add(ai_msg)
         await db.flush()
@@ -263,6 +278,9 @@ async def _chat_stream(
             "content": full_text,
             "token_count": token_count,
             "model_name": model_name,
+            "debug_context": debug_context,
+            "debug_request": messages,
+            "debug_response": {"content": full_text, "token_count": token_count, "model_name": model_name},
         })
 
     except Exception as e:
@@ -347,7 +365,7 @@ async def _generate_in_chat(
 
             ver_prompt = user_prompt
             if version_count > 1:
-                ver_prompt += f"\n\n（这是第{v_idx + 1}个版本，请提供与其他版本不同角度/风格的创作）"
+                ver_prompt += f"\n\n（这是第{v_idx + 1}/{version_count}个版本，请只输出1个完整文案，用与其他版本不同的角度/风格创作）"
 
             messages = [
                 {"role": "system", "content": system_prompt},
@@ -365,6 +383,14 @@ async def _generate_in_chat(
             duration_ms = int((time.time() - start_time) * 1000)
             word_cnt = len(full_text.replace(" ", "").replace("\n", ""))
 
+            debug_context = {
+                "session_id": session.id,
+                "template_id": template_id,
+                "context_turns": session.context_turns,
+                "slot": slot,
+                "model_config": {k: v for k, v in model_config.items() if k != "api_key"},
+                "generate_params": {"word_count": word_count, "version_count": version_count, "topic": topic},
+            }
             ai_meta = {
                 "type": "generate",
                 "generate_group_id": group_id,
@@ -374,6 +400,9 @@ async def _generate_in_chat(
                 "token_count": token_count,
                 "duration_ms": duration_ms,
                 "model_name": model_name,
+                "debug_context": debug_context,
+                "debug_request": messages,
+                "debug_response": {"content": full_text, "token_count": token_count, "model_name": model_name, "word_count": word_cnt},
             }
             ai_msg = ChatMessage(
                 session_id=session.id,
@@ -395,6 +424,9 @@ async def _generate_in_chat(
                 "word_count": word_cnt,
                 "generate_group_id": group_id,
                 "model_name": model_name,
+                "debug_context": debug_context,
+                "debug_request": messages,
+                "debug_response": {"content": full_text, "token_count": token_count, "model_name": model_name, "word_count": word_cnt},
             })
 
         duration_ms = int((time.time() - start_time) * 1000)
@@ -415,6 +447,7 @@ async def regenerate_message_stream(
     session_id: int,
     message_id: int,
     slot: str = "default",
+    generate_params: dict | None = None,
 ) -> AsyncGenerator[str, None]:
     """重新生成某条AI消息。"""
     session = await get_session(db, session_id)
@@ -433,6 +466,28 @@ async def regenerate_message_stream(
         yield _sse_event("error", {"message": "消息不存在或不是AI消息"})
         return
 
+    # 如果没传 generate_params，自动从前一条用户消息检测
+    if not generate_params:
+        all_msgs = await _get_messages(db, session_id)
+        prev_user = None
+        for m in all_msgs:
+            if m.id == message_id:
+                break
+            if m.role == "user":
+                prev_user = m
+        if prev_user and prev_user.msg_metadata:
+            try:
+                meta = json.loads(prev_user.msg_metadata) if isinstance(prev_user.msg_metadata, str) else prev_user.msg_metadata
+                if meta.get("type") == "generate":
+                    generate_params = {
+                        "template_id": meta.get("template_id"),
+                        "word_count": meta.get("word_count", 0),
+                        "version_count": meta.get("version_count", 1),
+                        "topic": prev_user.content,
+                    }
+            except (json.JSONDecodeError, TypeError):
+                pass
+
     # 删除该消息及之后的所有消息
     later_msgs = await db.execute(
         select(ChatMessage).where(
@@ -445,10 +500,129 @@ async def regenerate_message_stream(
     await db.flush()
     await db.commit()
 
-    messages = await _build_messages(db, session)
-
     model_config = resolve_model_config(slot)
     model_name = model_config.get("name") or model_config.get("model") or slot
+
+    # 有 generate_params → 走生成路径（多版本）
+    if generate_params:
+        template_id = generate_params.get("template_id") or session.template_id
+        version_count = min(max(generate_params.get("version_count", 1), 1), 5)
+        word_count = generate_params.get("word_count", 0)
+        topic = generate_params.get("topic", "")
+        source_text = generate_params.get("source_text", "")
+        custom_instruction = generate_params.get("custom_instruction", "")
+        group_id = str(uuid.uuid4())
+
+        if template_id:
+            system_prompt, user_prompt = await assemble_prompt(
+                db, template_id,
+                topic=topic, source_text=source_text,
+                custom_instruction=custom_instruction, word_count=word_count,
+            )
+        else:
+            system_prompt = "你是一位资深新媒体文案专家。"
+            parts = []
+            if topic:
+                parts.append(f"## 创作主题\n{topic}")
+            if source_text:
+                parts.append(f"## 原文内容\n{source_text}")
+            if custom_instruction:
+                parts.append(f"## 额外要求\n{custom_instruction}")
+            if word_count > 0:
+                parts.append(f"## 字数要求\n请将文案控制在{word_count}字左右。")
+            user_prompt = "\n\n".join(parts) if parts else "请根据以上设定生成文案。"
+
+        start_time = time.time()
+        total_tokens = 0
+
+        try:
+            for v_idx in range(version_count):
+                yield _sse_event("version_start", {
+                    "version_index": v_idx,
+                    "version_total": version_count,
+                    "generate_group_id": group_id,
+                })
+
+                ver_prompt = user_prompt
+                if version_count > 1:
+                    ver_prompt += f"\n\n（这是第{v_idx + 1}/{version_count}个版本，请只输出1个完整文案，用与其他版本不同的角度/风格创作）"
+
+                llm_messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": ver_prompt},
+                ]
+
+                full_text = ""
+                token_count = 0
+                async for chunk in stream_chat_messages(llm_messages, slot=slot):
+                    full_text += chunk
+                    token_count += 1
+                    yield _sse_event("token", {"text": chunk, "version_index": v_idx})
+
+                total_tokens += token_count
+                duration_ms = int((time.time() - start_time) * 1000)
+                word_cnt = len(full_text.replace(" ", "").replace("\n", ""))
+
+                regen_debug_ctx = {
+                    "session_id": session_id,
+                    "template_id": template_id,
+                    "slot": slot,
+                    "model_config": {k: v for k, v in model_config.items() if k != "api_key"},
+                    "generate_params": {"word_count": word_count, "version_count": version_count, "topic": topic},
+                    "is_regenerate": True,
+                }
+                ai_meta = {
+                    "type": "generate",
+                    "generate_group_id": group_id,
+                    "version_index": v_idx,
+                    "version_total": version_count,
+                    "word_count": word_cnt,
+                    "token_count": token_count,
+                    "duration_ms": duration_ms,
+                    "model_name": model_name,
+                    "debug_context": regen_debug_ctx,
+                    "debug_request": llm_messages,
+                    "debug_response": {"content": full_text, "token_count": token_count, "model_name": model_name, "word_count": word_cnt},
+                }
+                ai_msg = ChatMessage(
+                    session_id=session_id,
+                    role="assistant",
+                    content=full_text,
+                    token_count=token_count,
+                    msg_metadata=json.dumps(ai_meta, ensure_ascii=False),
+                )
+                db.add(ai_msg)
+                await db.flush()
+                await db.refresh(ai_msg)
+                await db.commit()
+
+                yield _sse_event("version_done", {
+                    "message_id": ai_msg.id,
+                    "version_index": v_idx,
+                    "content": full_text,
+                    "token_count": token_count,
+                    "word_count": word_cnt,
+                    "generate_group_id": group_id,
+                    "model_name": model_name,
+                    "debug_context": regen_debug_ctx,
+                    "debug_request": llm_messages,
+                    "debug_response": {"content": full_text, "token_count": token_count, "model_name": model_name, "word_count": word_cnt},
+                })
+
+            duration_ms = int((time.time() - start_time) * 1000)
+            yield _sse_event("done", {
+                "generate_group_id": group_id,
+                "total_tokens": total_tokens,
+                "duration_ms": duration_ms,
+                "version_count": version_count,
+            })
+        except Exception as e:
+            logger.error(f"重新生成(generate)失败 session={session_id}: {e}")
+            yield _sse_event("error", {"message": str(e)[:500]})
+        return
+
+    # 无 generate_params → 普通对话重新生成
+    messages = await _build_messages(db, session)
 
     full_text = ""
     token_count = 0
@@ -461,12 +635,28 @@ async def regenerate_message_stream(
             token_count += 1
             yield _sse_event("token", {"text": chunk})
 
+        regen_chat_debug_ctx = {
+            "session_id": session_id,
+            "template_id": session.template_id,
+            "context_turns": session.context_turns,
+            "slot": slot,
+            "model_config": {k: v for k, v in model_config.items() if k != "api_key"},
+            "is_regenerate": True,
+        }
+        regen_meta = {
+            "type": "chat",
+            "token_count": token_count,
+            "model_name": model_name,
+            "debug_context": regen_chat_debug_ctx,
+            "debug_request": messages,
+            "debug_response": {"content": full_text, "token_count": token_count, "model_name": model_name},
+        }
         ai_msg = ChatMessage(
             session_id=session_id,
             role="assistant",
             content=full_text,
             token_count=token_count,
-            msg_metadata=json.dumps({"type": "chat", "token_count": token_count, "model_name": model_name}, ensure_ascii=False),
+            msg_metadata=json.dumps(regen_meta, ensure_ascii=False),
         )
         db.add(ai_msg)
         await db.flush()
@@ -478,6 +668,9 @@ async def regenerate_message_stream(
             "content": full_text,
             "token_count": token_count,
             "model_name": model_name,
+            "debug_context": regen_chat_debug_ctx,
+            "debug_request": messages,
+            "debug_response": {"content": full_text, "token_count": token_count, "model_name": model_name},
         })
 
     except Exception as e:
@@ -569,6 +762,14 @@ async def send_message_multi_model_stream(
                 token_count += 1
                 await queue.put(("token", {"text": chunk, "slot": slot}))
 
+            compare_debug_ctx = {
+                "session_id": session.id,
+                "template_id": session.template_id,
+                "context_turns": session.context_turns,
+                "slot": slot,
+                "model_config": {k: v for k, v in mc.items() if k != "api_key"},
+                "is_compare": True,
+            }
             ai_msg = ChatMessage(
                 session_id=session.id,
                 role="assistant",
@@ -579,6 +780,9 @@ async def send_message_multi_model_stream(
                     "token_count": token_count,
                     "model_name": mn,
                     "compare_group_id": compare_group_id,
+                    "debug_context": compare_debug_ctx,
+                    "debug_request": messages,
+                    "debug_response": {"content": full_text, "token_count": token_count, "model_name": mn},
                 }, ensure_ascii=False),
             )
             db.add(ai_msg)
@@ -592,6 +796,9 @@ async def send_message_multi_model_stream(
                 "content": full_text,
                 "token_count": token_count,
                 "model_name": mn,
+                "debug_context": compare_debug_ctx,
+                "debug_request": messages,
+                "debug_response": {"content": full_text, "token_count": token_count, "model_name": mn},
             }))
         except Exception as e:
             logger.error(f"多模型生成失败 slot={slot}: {e}")

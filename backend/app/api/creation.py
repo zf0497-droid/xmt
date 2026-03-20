@@ -7,6 +7,7 @@ from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -26,6 +27,12 @@ router = APIRouter(prefix="/api/creation", tags=["creation"])
 
 class ReorderRequest(BaseModel):
     ids: List[int]
+
+
+class RegenerateRequest(BaseModel):
+    model_config = {"protected_namespaces": ()}
+    model_slot: str = "default"
+    generate_params: Optional[dict] = None
 
 
 class ExtractRequest(BaseModel):
@@ -704,6 +711,20 @@ class MessageEditRequest(BaseModel):
     content: str
 
 
+@router.get("/chat/sessions/{session_id}/messages/{message_id}")
+async def get_chat_message(
+    session_id: int, message_id: int, db: AsyncSession = Depends(get_db),
+):
+    from app.models import ChatMessage as CM
+    result = await db.execute(
+        select(CM).where(CM.id == message_id, CM.session_id == session_id)
+    )
+    msg = result.scalar_one_or_none()
+    if not msg:
+        raise HTTPException(status_code=404, detail="消息不存在")
+    return _message_to_dict(msg)
+
+
 @router.put("/chat/sessions/{session_id}/messages/{message_id}")
 async def edit_chat_message(
     session_id: int, message_id: int, body: MessageEditRequest, db: AsyncSession = Depends(get_db),
@@ -738,12 +759,14 @@ async def message_to_library(
 async def regenerate_chat_message(
     session_id: int,
     message_id: int,
-    model_slot: str = Query("default"),
+    body: RegenerateRequest = RegenerateRequest(),
     db: AsyncSession = Depends(get_db),
 ):
     return StreamingResponse(
         chat_service.regenerate_message_stream(
-            db=db, session_id=session_id, message_id=message_id, slot=model_slot,
+            db=db, session_id=session_id, message_id=message_id,
+            slot=body.model_slot,
+            generate_params=body.generate_params,
         ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},

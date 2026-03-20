@@ -51,7 +51,7 @@ export function SessionSidebar({
         <div className="p-3 border-b">
           <button
             onClick={onNewSession}
-            className="flex items-center gap-2 w-full px-3 py-2 text-sm rounded-md bg-primary/10 hover:bg-primary/20 text-primary transition-colors"
+            className="flex items-center gap-2 w-full px-3 py-2 text-sm rounded-xl bg-primary/10 hover:bg-primary/20 text-primary transition-colors"
           >
             <Plus className="h-4 w-4" />
             新建对话
@@ -59,7 +59,7 @@ export function SessionSidebar({
         </div>
 
         {/* Session list */}
-        <div className="flex-1 overflow-y-auto">
+        <div className="flex-1 overflow-y-auto p-2 space-y-1">
           {sessions.length === 0 ? (
             <div className="p-4 text-center text-xs text-muted-foreground">
               暂无对话记录
@@ -70,10 +70,11 @@ export function SessionSidebar({
                 key={session.id}
                 onClick={() => onSelectSession(session.id)}
                 className={cn(
-                  "group flex items-start gap-2 px-3 py-2.5 cursor-pointer transition-colors",
+                  "group flex items-start gap-2 px-3 py-2.5 cursor-pointer transition-colors rounded-xl",
                   "hover:bg-accent/50",
-                  currentSessionId === session.id &&
-                    "bg-primary/10 border-l-2 border-primary"
+                  currentSessionId === session.id
+                    ? "bg-primary/15 ring-1 ring-primary/30"
+                    : ""
                 )}
               >
                 <MessageSquare className="h-4 w-4 mt-0.5 shrink-0 text-muted-foreground" />

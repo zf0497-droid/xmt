@@ -22,10 +22,6 @@ interface ChatInputProps {
   selectedPromptId?: number | null
   onPromptChange?: (id: number) => void
   onPromptClear?: () => void
-  wordCount?: number
-  onWordCountChange?: (v: number) => void
-  versionCount?: number
-  onVersionCountChange?: (v: number) => void
   modelSlots?: string[]
   onModelSlotsChange?: (slots: string[]) => void
   contextTurns?: number
@@ -58,10 +54,6 @@ export function ChatInput({
   selectedPromptId,
   onPromptChange,
   onPromptClear,
-  wordCount = 0,
-  onWordCountChange,
-  versionCount = 1,
-  onVersionCountChange,
   modelSlots = ["default"],
   onModelSlotsChange,
   contextTurns = 4,
@@ -74,8 +66,6 @@ export function ChatInput({
   const [text, setText] = useState("")
   const [images, setImages] = useState<ImageAttachment[]>([])
   const [promptPopoverOpen, setPromptPopoverOpen] = useState(false)
-  const [customVersionInput, setCustomVersionInput] = useState(false)
-  const [customVersionValue, setCustomVersionValue] = useState("")
 
   const ref = useRef<HTMLTextAreaElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -192,15 +182,6 @@ export function ChatInput({
   const handlePromptSelect = (id: number) => {
     onPromptChange?.(id)
     setPromptPopoverOpen(false)
-  }
-
-  const handleCustomVersionConfirm = () => {
-    const n = parseInt(customVersionValue)
-    if (n && n > 0 && n <= 10) {
-      onVersionCountChange?.(n)
-    }
-    setCustomVersionInput(false)
-    setCustomVersionValue("")
   }
 
   return (
@@ -321,25 +302,27 @@ export function ChatInput({
                       {g.models.map((m) => {
                         const checked = modelSlots.includes(m.slot)
                         return (
-                          <label key={m.slot} className="flex items-center gap-2 px-2 py-1 rounded hover:bg-accent/50 cursor-pointer text-xs">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => {
-                                if (checked) {
-                                  const next = modelSlots.filter((s) => s !== m.slot)
-                                  onModelSlotsChange?.(next.length > 0 ? next : ["default"])
-                                } else {
-                                  const base = modelSlots.filter((s) => s !== "default")
-                                  if (base.length < 3) {
-                                    onModelSlotsChange?.([...base, m.slot])
+                          <div key={m.slot} className="flex items-center gap-1 px-2 py-1 rounded hover:bg-accent/50">
+                            <label className="flex items-center gap-2 flex-1 cursor-pointer text-xs">
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => {
+                                  if (checked) {
+                                    const next = modelSlots.filter((s) => s !== m.slot)
+                                    onModelSlotsChange?.(next.length > 0 ? next : ["default"])
+                                  } else {
+                                    const base = modelSlots.filter((s) => s !== "default")
+                                    if (base.length < 3) {
+                                      onModelSlotsChange?.([...base, m.slot])
+                                    }
                                   }
-                                }
-                              }}
-                              className="rounded border-muted-foreground/30"
-                            />
-                            <span>{m.label}</span>
-                          </label>
+                                }}
+                                className="rounded border-muted-foreground/30"
+                              />
+                              <span>{m.label}</span>
+                            </label>
+                          </div>
                         )
                       })}
                     </div>
@@ -351,64 +334,6 @@ export function ChatInput({
               </PopoverContent>
             </Popover>
           )}
-
-          {/* 4. 创作数量 */}
-          <div className="flex items-center gap-0.5 h-7 px-1 rounded-md border">
-            {[1, 2, 3].map((n) => (
-              <button
-                key={n}
-                onClick={() => { onVersionCountChange?.(n); setCustomVersionInput(false) }}
-                className={`w-5 h-5 rounded text-[10px] font-medium transition-colors ${
-                  versionCount === n && !customVersionInput
-                    ? "bg-primary/20 text-primary"
-                    : "hover:bg-accent/50 text-muted-foreground"
-                }`}
-                title={`生成${n}个版本`}
-              >
-                {n}
-              </button>
-            ))}
-            {customVersionInput ? (
-              <input
-                type="number"
-                min={1}
-                max={10}
-                value={customVersionValue}
-                onChange={(e) => setCustomVersionValue(e.target.value)}
-                onBlur={handleCustomVersionConfirm}
-                onKeyDown={(e) => { if (e.key === "Enter") handleCustomVersionConfirm() }}
-                autoFocus
-                className="w-[28px] h-5 rounded text-[10px] text-center bg-card border focus:outline-none focus:ring-1 focus:ring-primary"
-              />
-            ) : (
-              <button
-                onClick={() => setCustomVersionInput(true)}
-                className={`w-5 h-5 rounded text-[10px] font-medium transition-colors ${
-                  versionCount > 3
-                    ? "bg-primary/20 text-primary"
-                    : "hover:bg-accent/50 text-muted-foreground"
-                }`}
-                title="自定义数量"
-              >
-                {versionCount > 3 ? versionCount : "n"}
-              </button>
-            )}
-            <span className="text-[10px] text-muted-foreground ml-0.5">版</span>
-          </div>
-
-          {/* 4. 字数限制 */}
-          <div className="flex items-center gap-1 h-7 px-2 rounded-md border">
-            <input
-              type="number"
-              min={0}
-              step={50}
-              value={wordCount || ""}
-              onChange={(e) => onWordCountChange?.(Number(e.target.value) || 0)}
-              placeholder="不限"
-              className="w-[40px] text-xs text-center bg-transparent focus:outline-none"
-            />
-            <span className="text-[10px] text-muted-foreground">字</span>
-          </div>
 
           {/* 图片上传 */}
           <button

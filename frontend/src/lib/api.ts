@@ -845,6 +845,8 @@ export const creationApi = {
     request<any>(`/creation/chat/sessions/${id}`, { method: "DELETE" }),
   updateChatSession: (id: number, data: { model_slot?: string; title?: string; context_turns?: number }) =>
     request<any>(`/creation/chat/sessions/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
+  getMessage: (sessionId: number, messageId: number) =>
+    request<any>(`/creation/chat/sessions/${sessionId}/messages/${messageId}`),
   deleteMessage: (sessionId: number, messageId: number) =>
     request<any>(`/creation/chat/sessions/${sessionId}/messages/${messageId}`, { method: "DELETE" }),
   messageToLibrary: (sessionId: number, messageId: number, data: { category_id: number; title?: string }) =>

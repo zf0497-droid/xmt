@@ -11,6 +11,7 @@ interface ChatMessageListProps {
   onToLibrary?: (messageId: number) => void
   onEditMessage?: (messageId: number, newContent: string) => void
   onReExtract?: (messageId: number) => void
+  onRetry?: (message: ChatMessageData) => void
 }
 
 interface GroupedMessages {
@@ -160,7 +161,7 @@ function CompareGroup({
   )
 }
 
-export function ChatMessageList({ messages, isStreaming, sessionId, onRegenerate, onDelete, onToLibrary, onEditMessage, onReExtract }: ChatMessageListProps) {
+export function ChatMessageList({ messages, isStreaming, sessionId, onRegenerate, onDelete, onToLibrary, onEditMessage, onReExtract, onRetry }: ChatMessageListProps) {
   const bottomRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
@@ -223,6 +224,7 @@ export function ChatMessageList({ messages, isStreaming, sessionId, onRegenerate
             onToLibrary={onToLibrary}
             onEditMessage={onEditMessage}
             onReExtract={onReExtract}
+            onRetry={onRetry}
           />
         )
       })}

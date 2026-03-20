@@ -16,6 +16,18 @@ interface ImageAttachment {
   name: string
 }
 
+function getSavedModelSlots(): string[] {
+  try {
+    const saved = localStorage.getItem("cc_default_models")
+    if (saved) {
+      const parsed = JSON.parse(saved)
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed
+    }
+  } catch {}
+  const single = localStorage.getItem("cc_default_model")
+  return single ? [single] : ["default"]
+}
+
 export default function ContentCreation() {
 
   // ── 会话状态 ──
@@ -36,7 +48,8 @@ export default function ContentCreation() {
   // ── 输入框工具栏配置 ──
   const [wordCount, setWordCount] = useState(() => Number(localStorage.getItem("cc_word_count") ?? "150") || 150)
   const [versionCount, setVersionCount] = useState(1)
-  const [modelSlots, setModelSlots] = useState<string[]>(["default"])
+  const [defaultModelSlot, setDefaultModelSlot] = useState(() => localStorage.getItem("cc_default_model") || "default")
+  const [modelSlots, setModelSlots] = useState<string[]>(getSavedModelSlots)
   const [contextTurns, setContextTurns] = useState(4)
 
   // 兼容：单模型slot取第一个
@@ -45,7 +58,7 @@ export default function ContentCreation() {
   // ── UI ──
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [moduleEditorOpen, setModuleEditorOpen] = useState(false)
-  const [sourceMaterialDialogOpen, setSourceMaterialDialogOpen] = useState(false)
+  const [creationDialogOpen, setCreationDialogOpen] = useState(false)
   const [hasExtractedSource, setHasExtractedSource] = useState(false)
 
   // ── 会话列表 ──
@@ -65,7 +78,7 @@ export default function ContentCreation() {
     const p = prompts.find((t: any) => t.id === id)
     if (p) {
       if (p.default_version_count) setVersionCount(p.default_version_count)
-      if (p.requires_source) setSourceMaterialDialogOpen(true)
+      setCreationDialogOpen(true)
     }
   }, [prompts])
 
@@ -120,7 +133,7 @@ export default function ContentCreation() {
         })))
       }
       if (data.session) {
-        setModelSlots([data.session.model_slot || "default"])
+        setModelSlots(getSavedModelSlots())
         setContextTurns(data.session.context_turns || 4)
         if (data.session.template_id) {
           setSelectedPromptId(data.session.template_id)
@@ -132,15 +145,26 @@ export default function ContentCreation() {
   }, [])
 
   // ── 新建会话 ──
-  const handleNewSession = useCallback(() => {
-    setSessionId(null)
-    setMessages([])
-    setHasExtractedSource(false)
-    setSelectedPromptId(null)
-    setModelSlots(["default"])
-    setVersionCount(1)
-    setWordCount(0)
-  }, [])
+  const handleNewSession = useCallback(async () => {
+    try {
+      const slots = getSavedModelSlots()
+      const res = await creationApi.createChatSession({
+        model_slot: slots[0] || "default",
+        context_turns: contextTurns,
+      })
+      const id = res.id ?? res.session_id
+      setSessionId(id)
+      setMessages([])
+      setHasExtractedSource(false)
+      setSelectedPromptId(null)
+      setModelSlots(slots)
+      setVersionCount(1)
+      setWordCount(0)
+      refetchSessions()
+    } catch {
+      toast.error("创建对话失败")
+    }
+  }, [contextTurns, refetchSessions])
 
   // ── 删除会话 ──
   const handleDeleteSession = useCallback(async (sid: number) => {
@@ -168,8 +192,13 @@ export default function ContentCreation() {
   // ── 更新模型/上下文 ──
   const handleModelSlotsChange = useCallback(async (slots: string[]) => {
     setModelSlots(slots)
+    // 所有勾选的模型都是默认
+    const firstSlot = slots[0] || "default"
+    setDefaultModelSlot(firstSlot)
+    localStorage.setItem("cc_default_model", firstSlot)
+    localStorage.setItem("cc_default_models", JSON.stringify(slots))
     if (sessionId) {
-      try { await creationApi.updateChatSession(sessionId, { model_slot: slots[0] || "default" }) } catch {}
+      try { await creationApi.updateChatSession(sessionId, { model_slot: firstSlot }) } catch {}
     }
   }, [sessionId])
 
@@ -189,23 +218,23 @@ export default function ContentCreation() {
 
   // ── 提取文案回调（保存为source_text消息） ──
   const handleSourceExtracted = useCallback(async (text: string, platform?: string) => {
-    // 每次提取 = 新任务，彻底重置消息（保留 selectedPromptId，用户可能已选提示词）
-    setMessages([])
     setHasExtractedSource(true)
 
-    // 直接创建新 session（不用 ensureSession 避免旧 sessionId 闭包问题）
-    let sid: number | null = null
-    try {
-      const res = await creationApi.createChatSession({
-        model_slot: "default",
-        context_turns: contextTurns,
-      })
-      sid = res.id ?? res.session_id
-      setSessionId(sid)
-      refetchSessions()
-    } catch (e: any) {
-      toast.error(e.message || "创建对话失败")
-      return
+    // 复用当前会话，没有才新建（不允许系统自动创建新对话）
+    let sid = sessionId
+    if (!sid) {
+      try {
+        const res = await creationApi.createChatSession({
+          model_slot: defaultModelSlot,
+          context_turns: contextTurns,
+        })
+        sid = res.id ?? res.session_id
+        setSessionId(sid)
+        refetchSessions()
+      } catch (e: any) {
+        toast.error(e.message || "创建对话失败")
+        return
+      }
     }
     if (!sid) return
 
@@ -215,7 +244,7 @@ export default function ContentCreation() {
       content: text,
       metadata: { type: "source_text", platform, word_count: wordLen },
     }
-    setMessages([sourceMsg])  // 只有原文，无历史
+    setMessages((prev) => [...prev, sourceMsg])
     if (wordLen > 0) setWordCount(Math.round(wordLen / 10) * 10)
 
     // 保存到后端
@@ -225,7 +254,7 @@ export default function ContentCreation() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           content: text,
-          model_slot: "default",
+          model_slot: defaultModelSlot,
           source_text_meta: { type: "source_text", platform, word_count: wordLen },
         }),
       })
@@ -241,18 +270,7 @@ export default function ContentCreation() {
         })
       }
     } catch {}
-  }, [contextTurns, refetchSessions])
-
-  // ── 素材弹窗回调 ──
-  const handleSourceMaterialConfirm = useCallback((text: string, meta?: { platform?: string; filename?: string }) => {
-    setSourceMaterialDialogOpen(false)
-    handleSourceExtracted(text, meta?.platform)
-  }, [handleSourceExtracted])
-
-  const handleSourceMaterialCancel = useCallback(() => {
-    setSourceMaterialDialogOpen(false)
-    setSelectedPromptId(null)
-  }, [])
+  }, [sessionId, contextTurns, defaultModelSlot, refetchSessions])
 
   // ── 统一提交（合并发送+生成） ──
   const handleSubmit = useCallback(async (params: {
@@ -260,10 +278,15 @@ export default function ContentCreation() {
     sourceText?: string
     attachments?: ImageAttachment[]
     isGenerate: boolean
+    generateConfig?: { wordCount?: number; versionCount?: number; templateId?: number | null }
   }) => {
-    const { text, sourceText, attachments: imageAttachments, isGenerate } = params
+    const { text, sourceText, attachments: imageAttachments, isGenerate, generateConfig } = params
+    // 优先使用直接传入的 generateConfig，避免 React state 闭包导致值过期
+    const effectiveWordCount = generateConfig?.wordCount ?? wordCount
+    const effectiveVersionCount = generateConfig?.versionCount ?? versionCount
+    const effectiveTemplateId = generateConfig?.templateId !== undefined ? generateConfig.templateId : effectivePromptId
     // 判断当前提示词是否需要原文（非原创模式）
-    const currentPrompt = prompts.find((p: any) => p.id === effectivePromptId)
+    const currentPrompt = prompts.find((p: any) => p.id === effectiveTemplateId)
     const needsSource = currentPrompt?.requires_source ?? false
     // 原创模式：不传 source_text；非原创模式：取提取的原文
     const effectiveSourceText = needsSource
@@ -282,7 +305,11 @@ export default function ContentCreation() {
       })
 
       const userContent = isGenerate ? (text || (sourceText ? "创作文案" : "生成文案")) : text
-      const userMsg: ChatMessageData = { role: "user", content: userContent, attachments }
+      const userMsg: ChatMessageData = {
+        role: "user", content: userContent, attachments,
+        status: "sending",
+        _retryParams: { text: params.text, sourceText: params.sourceText, attachments: params.attachments, isGenerate: params.isGenerate, generateConfig: params.generateConfig },
+      }
       setMessages((prev) => [...prev, userMsg])
       setSelectedPromptId(null)
       setIsStreaming(true)
@@ -293,9 +320,9 @@ export default function ContentCreation() {
       const body: any = { content: userContent, model_slot: modelSlot, model_slots: modelSlots, attachments }
       if (isGenerate) {
         body.generate_params = {
-          template_id: effectivePromptId,
-          word_count: wordCount,
-          version_count: versionCount,
+          template_id: effectiveTemplateId,
+          word_count: effectiveWordCount,
+          version_count: 1, // 多模型时每个模型只生成1个版本
           topic: text || "",
           source_text: effectiveSourceText,
         }
@@ -317,7 +344,7 @@ export default function ContentCreation() {
                 const updated = [...prev]
                 for (let i = updated.length - 1; i >= 0; i--) {
                   if (updated[i].role === "user" && !updated[i].id) {
-                    updated[i] = { ...updated[i], id: data.id }
+                    updated[i] = { ...updated[i], id: data.id, status: undefined, _retryParams: undefined }
                     break
                   }
                 }
@@ -353,7 +380,13 @@ export default function ContentCreation() {
                       id: data.message_id,
                       content: data.content,
                       token_count: data.token_count,
-                      metadata: { ...m.metadata, token_count: data.token_count },
+                      metadata: {
+                        ...m.metadata,
+                        token_count: data.token_count,
+                        debug_context: data.debug_context,
+                        debug_request: data.debug_request,
+                        debug_response: data.debug_response,
+                      },
                     }
                     break
                   }
@@ -362,20 +395,53 @@ export default function ContentCreation() {
               })
             } else if (event === "done") {
               setIsStreaming(false)
-              setModelSlots(["default"])
+              setModelSlots(getSavedModelSlots())
               setVersionCount(1)
               setWordCount(0)
               refetchSessions()
             } else if (event === "error" || event === "model_error") {
               toast.error(data.message ?? "发送失败")
+              setMessages((prev) => {
+                const updated = [...prev]
+                for (let i = updated.length - 1; i >= 0; i--) {
+                  if (updated[i].role === "user" && updated[i].status === "sending") {
+                    updated[i] = { ...updated[i], status: "failed" }
+                    break
+                  }
+                }
+                return updated
+              })
               setIsStreaming(false)
             }
           },
           () => setIsStreaming(false),
-          (err) => { toast.error(err); setIsStreaming(false) },
+          (err) => {
+            toast.error(err)
+            setMessages((prev) => {
+              const updated = [...prev]
+              for (let i = updated.length - 1; i >= 0; i--) {
+                if (updated[i].role === "user" && updated[i].status === "sending") {
+                  updated[i] = { ...updated[i], status: "failed" }
+                  break
+                }
+              }
+              return updated
+            })
+            setIsStreaming(false)
+          },
         )
       } catch (e: any) {
         if (e.name !== "AbortError") toast.error(e.message || "发送失败")
+        setMessages((prev) => {
+          const updated = [...prev]
+          for (let i = updated.length - 1; i >= 0; i--) {
+            if (updated[i].role === "user" && updated[i].status === "sending") {
+              updated[i] = { ...updated[i], status: "failed" }
+              break
+            }
+          }
+          return updated
+        })
         setIsStreaming(false)
       }
     } else if (isGenerate) {
@@ -383,7 +449,11 @@ export default function ContentCreation() {
       if (!sid) return
 
       const userContent = text || (sourceText ? "创作文案" : "生成文案")
-      const userMsg: ChatMessageData = { role: "user", content: userContent }
+      const userMsg: ChatMessageData = {
+        role: "user", content: userContent,
+        status: "sending",
+        _retryParams: { text: params.text, sourceText: params.sourceText, attachments: params.attachments, isGenerate: params.isGenerate, generateConfig: params.generateConfig },
+      }
       setMessages((prev) => [...prev, userMsg])
       setSelectedPromptId(null)
       setIsStreaming(true)
@@ -392,9 +462,9 @@ export default function ContentCreation() {
       abortRef.current = controller
 
       const generateParams: any = {
-        template_id: effectivePromptId,
-        word_count: wordCount,
-        version_count: versionCount,
+        template_id: effectiveTemplateId,
+        word_count: effectiveWordCount,
+        version_count: effectiveVersionCount,
         topic: text || "",
         source_text: effectiveSourceText,
       }
@@ -419,7 +489,7 @@ export default function ContentCreation() {
                 const updated = [...prev]
                 for (let i = updated.length - 1; i >= 0; i--) {
                   if (updated[i].role === "user" && !updated[i].id) {
-                    updated[i] = { ...updated[i], id: data.id }
+                    updated[i] = { ...updated[i], id: data.id, status: undefined, _retryParams: undefined }
                     break
                   }
                 }
@@ -456,27 +526,68 @@ export default function ContentCreation() {
                     id: data.message_id,
                     content: data.content,
                     token_count: data.token_count,
-                    metadata: { ...last.metadata, token_count: data.token_count, word_count: data.word_count, model_name: data.model_name },
+                    metadata: {
+                      ...last.metadata,
+                      token_count: data.token_count,
+                      word_count: data.word_count,
+                      model_name: data.model_name,
+                      debug_context: data.debug_context,
+                      debug_request: data.debug_request,
+                      debug_response: data.debug_response,
+                    },
                   }
                 }
                 return updated
               })
             } else if (event === "done") {
               setIsStreaming(false)
-              setModelSlots(["default"])
+              setModelSlots(getSavedModelSlots())
               setVersionCount(1)
               setWordCount(0)
               refetchSessions()
             } else if (event === "error") {
               toast.error(data.message ?? "生成失败")
+              setMessages((prev) => {
+                const updated = [...prev]
+                for (let i = updated.length - 1; i >= 0; i--) {
+                  if (updated[i].role === "user" && updated[i].status === "sending") {
+                    updated[i] = { ...updated[i], status: "failed" }
+                    break
+                  }
+                }
+                return updated
+              })
               setIsStreaming(false)
             }
           },
           () => setIsStreaming(false),
-          (err) => { toast.error(err); setIsStreaming(false) },
+          (err) => {
+            toast.error(err)
+            setMessages((prev) => {
+              const updated = [...prev]
+              for (let i = updated.length - 1; i >= 0; i--) {
+                if (updated[i].role === "user" && updated[i].status === "sending") {
+                  updated[i] = { ...updated[i], status: "failed" }
+                  break
+                }
+              }
+              return updated
+            })
+            setIsStreaming(false)
+          },
         )
       } catch (e: any) {
         if (e.name !== "AbortError") toast.error(e.message || "生成失败")
+        setMessages((prev) => {
+          const updated = [...prev]
+          for (let i = updated.length - 1; i >= 0; i--) {
+            if (updated[i].role === "user" && updated[i].status === "sending") {
+              updated[i] = { ...updated[i], status: "failed" }
+              break
+            }
+          }
+          return updated
+        })
         setIsStreaming(false)
       }
     } else {
@@ -490,7 +601,11 @@ export default function ContentCreation() {
         return { type: "image", media_type: "image/png", data: img.data }
       })
 
-      const userMsg: ChatMessageData = { role: "user", content: text, attachments }
+      const userMsg: ChatMessageData = {
+        role: "user", content: text, attachments,
+        status: "sending",
+        _retryParams: { text: params.text, sourceText: params.sourceText, attachments: params.attachments, isGenerate: params.isGenerate, generateConfig: params.generateConfig },
+      }
       const assistantMsg: ChatMessageData = { role: "assistant", content: "" }
       setMessages((prev) => [...prev, userMsg, assistantMsg])
       setSelectedPromptId(null)
@@ -528,7 +643,14 @@ export default function ContentCreation() {
                     ...last,
                     id: data.message_id,
                     token_count: data.token_count,
-                    metadata: { type: "chat", token_count: data.token_count, model_name: data.model_name },
+                    metadata: {
+                      type: "chat",
+                      token_count: data.token_count,
+                      model_name: data.model_name,
+                      debug_context: data.debug_context,
+                      debug_request: data.debug_request,
+                      debug_response: data.debug_response,
+                    },
                   }
                 }
                 return updated
@@ -540,25 +662,98 @@ export default function ContentCreation() {
                 const updated = [...prev]
                 const userIdx = updated.length - 2
                 if (userIdx >= 0 && updated[userIdx]?.role === "user") {
-                  updated[userIdx] = { ...updated[userIdx], id: data.id }
+                  updated[userIdx] = { ...updated[userIdx], id: data.id, status: undefined, _retryParams: undefined }
                 }
                 return updated
               })
               refetchSessions()
             } else if (event === "error") {
               toast.error(data.message ?? "发送失败")
+              setMessages((prev) => {
+                const updated = prev.filter((m) => !(m.role === "assistant" && !m.id && !m.content))
+                for (let i = updated.length - 1; i >= 0; i--) {
+                  if (updated[i].role === "user" && updated[i].status === "sending") {
+                    updated[i] = { ...updated[i], status: "failed" }
+                    break
+                  }
+                }
+                return updated
+              })
               setIsStreaming(false)
             }
           },
           () => setIsStreaming(false),
-          (err) => { toast.error(err); setIsStreaming(false) },
+          (err) => {
+            toast.error(err)
+            setMessages((prev) => {
+              const updated = prev.filter((m) => !(m.role === "assistant" && !m.id && !m.content))
+              for (let i = updated.length - 1; i >= 0; i--) {
+                if (updated[i].role === "user" && updated[i].status === "sending") {
+                  updated[i] = { ...updated[i], status: "failed" }
+                  break
+                }
+              }
+              return updated
+            })
+            setIsStreaming(false)
+          },
         )
       } catch (e: any) {
         if (e.name !== "AbortError") toast.error(e.message || "发送失败")
+        setMessages((prev) => {
+          const updated = prev.filter((m) => !(m.role === "assistant" && !m.id && !m.content))
+          for (let i = updated.length - 1; i >= 0; i--) {
+            if (updated[i].role === "user" && updated[i].status === "sending") {
+              updated[i] = { ...updated[i], status: "failed" }
+              break
+            }
+          }
+          return updated
+        })
         setIsStreaming(false)
       }
     }
   }, [ensureSession, effectivePromptId, wordCount, versionCount, modelSlot, modelSlots, messages, prompts, refetchSessions])
+
+  // ── 创作弹窗回调（统一素材+配置） ──
+  const handleCreationDialogConfirm = useCallback((result: {
+    sourceText?: string
+    sourceMeta?: { platform?: string; filename?: string }
+    config: { topic: string; wordCount: number; versionCount: number }
+  }) => {
+    setCreationDialogOpen(false)
+    const { sourceText, sourceMeta, config } = result
+    setWordCount(config.wordCount)
+    setVersionCount(config.versionCount)
+    localStorage.setItem("cc_word_count", String(config.wordCount))
+    if (sourceText) {
+      handleSourceExtracted(sourceText, sourceMeta?.platform)
+    }
+    // 直接通过 generateConfig 传递参数，避免 React state 闭包导致值过期
+    setTimeout(() => {
+      handleSubmit({
+        text: config.topic,
+        isGenerate: true,
+        generateConfig: {
+          wordCount: config.wordCount,
+          versionCount: config.versionCount,
+        },
+      })
+    }, 0)
+  }, [handleSourceExtracted, handleSubmit])
+
+  const handleCreationDialogCancel = useCallback(() => {
+    setCreationDialogOpen(false)
+    setSelectedPromptId(null)
+  }, [])
+
+  // ── 重发失败消息 ──
+  const handleRetry = useCallback((message: ChatMessageData) => {
+    setMessages((prev) => prev.filter((m) => m !== message))
+    if (message._retryParams) {
+      handleSubmit(message._retryParams)
+    }
+  }, [handleSubmit])
 
   // ── 删除消息 ──
   const handleDeleteMessage = useCallback(async (messageId: number) => {
@@ -619,17 +814,44 @@ export default function ContentCreation() {
     if (!sessionId || !messageId) return
     setIsStreaming(true)
 
+    // 检查目标消息前面的用户消息，判断是否是 generate 类型
+    let generateParams: Record<string, unknown> | null = null
+    const targetIdx = messages.findIndex((m) => m.id === messageId)
+    if (targetIdx > 0) {
+      for (let i = targetIdx - 1; i >= 0; i--) {
+        if (messages[i].role === "user") {
+          const meta = messages[i].metadata
+          if (meta?.type === "generate") {
+            generateParams = {
+              template_id: meta.template_id,
+              word_count: meta.word_count || 0,
+              version_count: meta.version_count || 1,
+              topic: messages[i].content,
+            }
+          }
+          break
+        }
+      }
+    }
+
     try {
       const res = await fetch(
-        `/api/creation/chat/sessions/${sessionId}/messages/${messageId}/regenerate?model_slot=${modelSlot}`,
-        { method: "POST" },
+        `/api/creation/chat/sessions/${sessionId}/messages/${messageId}/regenerate`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model_slot: modelSlot,
+            generate_params: generateParams,
+          }),
+        },
       )
 
-      // 移除该消息
+      // 移除该消息及之后的所有消息
       setMessages((prev) => {
         const idx = prev.findIndex((m) => m.id === messageId)
-        if (idx >= 0) return [...prev.slice(0, idx), { role: "assistant" as const, content: "" }]
-        return [...prev, { role: "assistant" as const, content: "" }]
+        if (idx >= 0) return prev.slice(0, idx)
+        return prev
       })
 
       await consumeSSE(
@@ -644,7 +866,18 @@ export default function ContentCreation() {
               }
               return updated
             })
-          } else if (event === "done") {
+          } else if (event === "version_start") {
+            setMessages((prev) => [...prev, {
+              role: "assistant" as const,
+              content: "",
+              metadata: {
+                type: "generate" as const,
+                generate_group_id: data.generate_group_id,
+                version_index: data.version_index,
+                version_total: data.version_total,
+              },
+            }])
+          } else if (event === "version_done") {
             setMessages((prev) => {
               const updated = [...prev]
               const last = updated[updated.length - 1]
@@ -652,13 +885,48 @@ export default function ContentCreation() {
                 updated[updated.length - 1] = {
                   ...last,
                   id: data.message_id,
+                  content: data.content,
                   token_count: data.token_count,
-                  metadata: { type: "chat", token_count: data.token_count },
+                  metadata: {
+                    ...last.metadata,
+                    token_count: data.token_count,
+                    word_count: data.word_count,
+                    model_name: data.model_name,
+                    debug_context: data.debug_context,
+                    debug_request: data.debug_request,
+                    debug_response: data.debug_response,
+                  },
                 }
               }
               return updated
             })
+          } else if (event === "status") {
+            setMessages((prev) => [...prev, { role: "assistant" as const, content: "" }])
+          } else if (event === "done") {
+            if (data.message_id) {
+              setMessages((prev) => {
+                const updated = [...prev]
+                const last = updated[updated.length - 1]
+                if (last?.role === "assistant") {
+                  updated[updated.length - 1] = {
+                    ...last,
+                    id: data.message_id,
+                    token_count: data.token_count,
+                    metadata: {
+                      type: "chat" as const,
+                      token_count: data.token_count,
+                      model_name: data.model_name,
+                      debug_context: data.debug_context,
+                      debug_request: data.debug_request,
+                      debug_response: data.debug_response,
+                    },
+                  }
+                }
+                return updated
+              })
+            }
             setIsStreaming(false)
+            refetchSessions()
           } else if (event === "error") {
             toast.error(data.message ?? "重新生成失败")
             setIsStreaming(false)
@@ -671,7 +939,7 @@ export default function ContentCreation() {
       if (e.name !== "AbortError") toast.error(e.message || "重新生成失败")
       setIsStreaming(false)
     }
-  }, [sessionId, modelSlot])
+  }, [sessionId, modelSlot, messages, refetchSessions])
 
   return (
     <div className="flex -m-6 -mb-10 h-[calc(100vh-3.5rem-1.75rem)] overflow-hidden">
@@ -706,6 +974,7 @@ export default function ContentCreation() {
           onToLibrary={handleToLibrary}
           onEditMessage={handleEditMessage}
           onReExtract={handleReExtract}
+          onRetry={handleRetry}
         />
 
         {/* 输入区域 */}
@@ -716,27 +985,27 @@ export default function ContentCreation() {
           selectedPromptId={effectivePromptId}
           onPromptChange={handlePromptChange}
           onPromptClear={handlePromptClear}
-          wordCount={wordCount}
-          onWordCountChange={handleWordCountChange}
-          versionCount={versionCount}
-          onVersionCountChange={setVersionCount}
           modelSlots={modelSlots}
           onModelSlotsChange={handleModelSlotsChange}
           contextTurns={contextTurns}
           onContextTurnsChange={handleContextTurnsChange}
           models={models}
           onEditModules={() => setModuleEditorOpen(true)}
-          onOpenSourceDialog={() => setSourceMaterialDialogOpen(true)}
+          onOpenSourceDialog={() => setCreationDialogOpen(true)}
           hasExtractedSource={hasExtractedSource}
         />
       </div>
 
-      {/* 素材获取弹窗 */}
+      {/* 创作弹窗（素材+配置一体） */}
       <SourceMaterialDialog
-        open={sourceMaterialDialogOpen}
+        open={creationDialogOpen}
         promptName={selectedPromptName}
-        onConfirm={handleSourceMaterialConfirm}
-        onCancel={handleSourceMaterialCancel}
+        requiresSource={prompts.find((p: any) => p.id === selectedPromptId)?.requires_source ?? false}
+        defaultWordCount={wordCount}
+        defaultVersionCount={versionCount}
+        hideVersionCount={modelSlots.length > 1}
+        onConfirm={handleCreationDialogConfirm}
+        onCancel={handleCreationDialogCancel}
       />
 
       {/* 提示词编辑Sheet */}

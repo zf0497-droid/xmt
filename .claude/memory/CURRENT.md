@@ -1,11 +1,11 @@
 # 当前进度
 
-> 上次更新：2026-03-20 14:30
+> 上次更新：2026-03-20 20:16
 
 ## 本次会话改动
-- 撤销错误的前端会话新建逻辑（hasPriorChat）
-- 修复字数默认值：原创150字 + localStorage 记住用户偏好 + 非原创取原文整十数
-- 修复上下文隔离：原创模式不传 source_text，非原创只传提取的原文
+[20:16] 修改: frontend/src/pages/ContentCreation.tsx
+[20:16] 修改: frontend/src/components/creation/SessionSidebar.tsx
+[20:16] 修改: frontend/src/components/creation/SessionSidebar.tsx
 
 ## 状态
 - 会话正常结束

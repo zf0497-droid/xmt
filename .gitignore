@@ -20,6 +20,8 @@ frontend/dist/
 
 # Data
 data/db/*.db
+backend/data/db/*.db
+*.db
 data/downloads/*
 data/whisper/*
 !data/db/.gitkeep
